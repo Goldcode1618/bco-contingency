@@ -1,0 +1,16 @@
+{
+  "dry_run": true,
+  "udp_port": 50505,
+  "gateway_ip": "auto",
+  "heartbeat_timeout_ms": 750,
+  "startup_grace_seconds": 15,
+  "require_heartbeat_to_arm": true,
+  "abort_cooldown_seconds": 300,
+  "countdown_seconds": 10,
+  "disconnect_verify_seconds": 3.0,
+  "fast_path_verify_seconds": 0.4,
+  "allow_path_c_trigger": true,
+  "auto_cancel_countdown_on_recovery": true,
+  "enable_tray_icon": true,
+  "backup_dir": "C:\\Contingency_Backup"
+}

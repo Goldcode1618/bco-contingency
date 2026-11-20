@@ -1,0 +1,422 @@
+/*
+  ====================================================================================
+  Blackout Contingency Orchestrator (BCO) — Sentry Firmware (v1.2)
+  Target Board : ESP32-C3 SuperMini / DevKitM-1 (RISC-V 160MHz)
+  Framework    : Arduino C++
+  Purpose      : High-speed Pre-Diode Mains AC Grid Sensing & Fast-Path UDP Telemetry
+  Port         : UDP 50505
+  ====================================================================================
+*/
+
+#include <WiFi.h>
+#include <WiFiMulti.h>
+#include <WiFiUdp.h>
+#include <Preferences.h>
+#include <esp_wifi.h>
+#include "wifi_secrets.h"
+
+// -----------------------------------------------------------------------------------
+// CONFIGURATION PARAMETERS
+// -----------------------------------------------------------------------------------
+#define UDP_PORT            50505
+
+// Set false for real hardware Pre-D1 ADC sensing on GPIO 2.
+// Set true ONLY for desk simulation without 5V connected to J1.
+#define BENCH_TEST_MODE     false
+
+#define PIN_ADC_SENSE       2                      // GPIO 2: ADC1_CH2 (Pre-D1 Mains Sense Tap)
+#define PIN_STATUS_LED      8                      // GPIO 8: Onboard LED (Active LOW on SuperMini)
+
+#define HEARTBEAT_HZ        4                      // 4 Hz routine telemetry
+#define HEARTBEAT_INTERVAL  (1000 / HEARTBEAT_HZ)  // 250 ms
+
+// Grid Voltage Sensing Thresholds (Calibrated mV on GPIO 2)
+// Nominal V_sense Pre-Diode: 5.00V * (18k / 28k) = 3.214V
+// Note: ESP32-C3 ADC_11db saturates above ~2.5V-3.1V depending on chip,
+// while 2000mV drop threshold and 2200mV hysteresis sit inside linear calibrated range.
+#define V_SENSE_DROP_MV     2000                   // Drop threshold: < 2.00V
+#define V_SENSE_RECOVER_MV  2200                   // Hysteresis recovery: > 2.20V
+
+// -----------------------------------------------------------------------------------
+// GLOBAL INSTANCES & STATE
+// -----------------------------------------------------------------------------------
+WiFiMulti wifiMulti;
+WiFiUDP udpClient;
+Preferences prefs;
+
+unsigned long lastHeartbeatMillis = 0;
+unsigned long lastLedBlinkMillis = 0;
+unsigned long lastWifiCheckMillis = 0;
+uint8_t wifiRetryCount = 0;
+uint32_t packetSequence = 0;
+bool ledState = false;
+bool udpStarted = false;
+
+// Grid state: 1 = Normal Grid Healthy, 0 = Mains Blackout / Drop
+int currentGridState = 1;
+bool emergencyBurstSent = false;
+
+// Moving average filter (in millivolts) for smooth routine telemetries
+const int FILTER_SAMPLES = 8;
+uint32_t adcMvReadings[FILTER_SAMPLES];
+int filterIndex = 0;
+uint32_t totalAdcMv = 0;
+
+// Serial input buffer for diagnostic/Wi-Fi provisioning commands
+String serialCmdBuffer;
+bool benchFailInjected = false;
+
+// -----------------------------------------------------------------------------------
+// HELPER: NETWORK TARGETING
+// -----------------------------------------------------------------------------------
+IPAddress getBroadcastIP() {
+  uint32_t ip = (uint32_t)WiFi.localIP();
+  uint32_t mask = (uint32_t)WiFi.subnetMask();
+  if (ip == 0 || mask == 0) {
+    return IPAddress(255, 255, 255, 255);
+  }
+  return IPAddress(ip | (~mask));
+}
+
+String getFallbackUnicastIP() {
+  String activeSsid = WiFi.SSID();
+  if (activeSsid == WIFI_SECONDARY_SSID) {
+    return String(UDP_FALLBACK_CAMPUS_IP);
+  }
+  if (activeSsid == WIFI_PRIMARY_SSID) {
+    return String(UDP_FALLBACK_HOME_IP);
+  }
+  String savedFallback = prefs.getString("fallback_ip", "");
+  if (savedFallback.length() > 0) {
+    return savedFallback;
+  }
+  return String(UDP_FALLBACK_HOME_IP);
+}
+
+void sendUdpDualPath(const char* payload) {
+  size_t len = strlen(payload);
+  IPAddress broadcastIp = getBroadcastIP();
+  String fallbackIpStr = getFallbackUnicastIP();
+
+  // 1. Dynamic Subnet Broadcast
+  udpClient.beginPacket(broadcastIp, UDP_PORT);
+  udpClient.write((const uint8_t*)payload, len);
+  udpClient.endPacket();
+
+  // 2. Direct Unicast Fallback to Workstation AM5
+  IPAddress fallbackIp;
+  if (fallbackIp.fromString(fallbackIpStr) && fallbackIp != broadcastIp) {
+    udpClient.beginPacket(fallbackIp, UDP_PORT);
+    udpClient.write((const uint8_t*)payload, len);
+    udpClient.endPacket();
+  }
+}
+
+// -----------------------------------------------------------------------------------
+// HELPER: CALIBRATED ADC READING (mV)
+// -----------------------------------------------------------------------------------
+uint32_t readInstantSenseMv() {
+#if BENCH_TEST_MODE
+  return benchFailInjected ? 400 : 3214;
+#else
+  return analogReadMilliVolts(PIN_ADC_SENSE);
+#endif
+}
+
+uint32_t getFilteredSenseMv() {
+#if BENCH_TEST_MODE
+  return (currentGridState == 1) ? 3214 : 400;
+#else
+  totalAdcMv -= adcMvReadings[filterIndex];
+  uint32_t readingMv = analogReadMilliVolts(PIN_ADC_SENSE);
+  adcMvReadings[filterIndex] = readingMv;
+  totalAdcMv += readingMv;
+  filterIndex = (filterIndex + 1) % FILTER_SAMPLES;
+  return totalAdcMv / FILTER_SAMPLES;
+#endif
+}
+
+// -----------------------------------------------------------------------------------
+// HELPER: SERIAL DIAGNOSTICS & PROVISIONING
+// -----------------------------------------------------------------------------------
+void printDiagnostics() {
+  int raw = analogRead(PIN_ADC_SENSE);
+  uint32_t mv = analogReadMilliVolts(PIN_ADC_SENSE);
+  Serial.println("\n--- [BCO-SENTRY DIAGNOSTICS] ---");
+  Serial.printf("Bench Test Mode : %s\n", BENCH_TEST_MODE ? "TRUE (SIMULATED)" : "FALSE (LIVE GPIO 2)");
+  Serial.printf("GPIO 2 ADC Raw  : %d / 4095\n", raw);
+  Serial.printf("GPIO 2 Calib mV : %lu mV (%.3f V)\n", (unsigned long)mv, mv / 1000.0f);
+  Serial.printf("Grid State      : %d (%s)\n", currentGridState, currentGridState == 1 ? "HEALTHY" : "MAINS_FAIL");
+  Serial.printf("Wi-Fi Status    : %d (%s)\n", WiFi.status(), WiFi.status() == WL_CONNECTED ? "CONNECTED" : "DISCONNECTED");
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.printf("SSID / RSSI     : %s (%d dBm)\n", WiFi.SSID().c_str(), WiFi.RSSI());
+    Serial.printf("Local IP / Mask : %s / %s\n", WiFi.localIP().toString().c_str(), WiFi.subnetMask().toString().c_str());
+    Serial.printf("Gateway IP      : %s\n", WiFi.gatewayIP().toString().c_str());
+    Serial.printf("UDP Broadcast   : %s:%d\n", getBroadcastIP().toString().c_str(), UDP_PORT);
+    Serial.printf("UDP Fallback    : %s:%d\n", getFallbackUnicastIP().c_str(), UDP_PORT);
+  }
+  Serial.println("Commands: 's'=status, 'n'=scan Wi-Fi, 'w:SSID,PASS'=save Wi-Fi to NVS, 'c'=clear NVS Wi-Fi");
+  Serial.println("--------------------------------");
+}
+
+void scanNetworks() {
+  Serial.println("\n[Wi-Fi Scan] Pausing reconnect & scanning 2.4GHz networks...");
+  WiFi.setAutoReconnect(false);
+  WiFi.disconnect(true);
+  delay(300);
+  int n = WiFi.scanNetworks(false, true);
+  Serial.printf("[Wi-Fi Scan] Scan return code / count: %d\n", n);
+  if (n <= 0) {
+    Serial.println("[Wi-Fi Scan] No networks found or scan failed.");
+  } else {
+    for (int i = 0; i < n; i++) {
+      Serial.printf("  %2d: %-24s | %4d dBm | Ch %2d | Auth %d\n",
+                    i + 1, WiFi.SSID(i).c_str(), WiFi.RSSI(i), WiFi.channel(i), WiFi.encryptionType(i));
+    }
+  }
+  WiFi.scanDelete();
+  WiFi.setAutoReconnect(true);
+  String customSsid = prefs.getString("ssid", "");
+  String customPass = prefs.getString("pass", "");
+  if (customSsid.length() > 0) {
+    WiFi.begin(customSsid.c_str(), customPass.c_str());
+  }
+}
+
+void handleSerialCommands() {
+  while (Serial.available() > 0) {
+    char ch = (char)Serial.read();
+    if (ch == '\r') {
+      continue;
+    }
+    if (ch == '\n') {
+      serialCmdBuffer.trim();
+      if (serialCmdBuffer.length() == 0) {
+        continue;
+      }
+      if (serialCmdBuffer.equalsIgnoreCase("s")) {
+        printDiagnostics();
+      } else if (serialCmdBuffer.equalsIgnoreCase("n")) {
+        scanNetworks();
+      } else if (serialCmdBuffer.equalsIgnoreCase("f")) {
+        benchFailInjected = true;
+        Serial.println("[SERIAL] Forced bench fail state.");
+      } else if (serialCmdBuffer.equalsIgnoreCase("r")) {
+        benchFailInjected = false;
+        Serial.println("[SERIAL] Restored bench healthy state.");
+      } else if (serialCmdBuffer.equalsIgnoreCase("c")) {
+        prefs.clear();
+        Serial.println("[NVS] Cleared saved Wi-Fi credentials. Rebooting...");
+        delay(300);
+        ESP.restart();
+      } else if (serialCmdBuffer.startsWith("w:") || serialCmdBuffer.startsWith("W:")) {
+        String body = serialCmdBuffer.substring(2);
+        int commaIdx = body.indexOf(',');
+        if (commaIdx > 0) {
+          String newSsid = body.substring(0, commaIdx);
+          String newPass = body.substring(commaIdx + 1);
+          newSsid.trim();
+          newPass.trim();
+          prefs.putString("ssid", newSsid);
+          prefs.putString("pass", newPass);
+          Serial.printf("[NVS] Saved Wi-Fi '%s'. Rebooting to connect...\n", newSsid.c_str());
+          delay(300);
+          ESP.restart();
+        } else {
+          Serial.println("[ERR] Format: w:SSID,PASSWORD");
+        }
+      }
+      serialCmdBuffer = "";
+    } else {
+      if (serialCmdBuffer.length() < 128) {
+        serialCmdBuffer += ch;
+      }
+      // Also handle single-character immediate triggers without newline
+      if (serialCmdBuffer.length() == 1 && (ch == 's' || ch == 'S')) {
+        printDiagnostics();
+        serialCmdBuffer = "";
+      } else if (serialCmdBuffer.length() == 1 && (ch == 'n' || ch == 'N')) {
+        scanNetworks();
+        serialCmdBuffer = "";
+      }
+    }
+  }
+}
+
+// -----------------------------------------------------------------------------------
+// HELPER: TRANSMIT EMERGENCY 3X BURST
+// -----------------------------------------------------------------------------------
+void sendEmergencyMainsFailBurst(float vSense, int rssi) {
+  char emergencyPayload[192];
+  snprintf(
+    emergencyPayload,
+    sizeof(emergencyPayload),
+    "{\"node\": \"BCO_SENTRY_HW\", \"status\": \"MAINS_FAIL\", \"v_sense\": %.3f, \"rssi\": %d, \"uptime_ms\": %lu}",
+    vSense,
+    rssi,
+    millis()
+  );
+
+  for (int burst = 0; burst < 3; burst++) {
+    sendUdpDualPath(emergencyPayload);
+    delay(2);
+  }
+
+  Serial.printf("[FAST-PATH-EMERGENCY] Burst 3x MAINS_FAIL sent! V_sense: %.3fV\n", vSense);
+  digitalWrite(PIN_STATUS_LED, HIGH); // Alarm LED Off (Active-LOW)
+}
+
+// -----------------------------------------------------------------------------------
+// SETUP INITIALIZATION
+// -----------------------------------------------------------------------------------
+void setup() {
+  Serial.begin(115200);
+  delay(300);
+  Serial.println("\n[BCO-SENTRY] Initializing ESP32-C3 Sentry Node v1.2...");
+
+  pinMode(PIN_STATUS_LED, OUTPUT);
+  digitalWrite(PIN_STATUS_LED, HIGH); // LED Off initially (Active-LOW on SuperMini)
+
+  // Configure ADC1_CH2 (GPIO 2) with 12-bit resolution and 11dB attenuation
+  analogReadResolution(12);
+  analogSetPinAttenuation(PIN_ADC_SENSE, ADC_11db);
+
+  // Prime the moving average buffer
+  for (int i = 0; i < FILTER_SAMPLES; i++) {
+    adcMvReadings[i] = analogReadMilliVolts(PIN_ADC_SENSE);
+    totalAdcMv += adcMvReadings[i];
+    delay(5);
+  }
+
+  // Initialize NVS Wi-Fi credentials + WiFiMulti
+  prefs.begin("bco_wifi", false);
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
+  WiFi.setTxPower(WIFI_POWER_11dBm); // Balanced SuperMini RF power (avoids 20dBm brownout while keeping strong TX)
+  WiFi.setAutoReconnect(true);
+
+  WiFi.onEvent([](WiFiEvent_t event, WiFiEventInfo_t info) {
+    if (event == ARDUINO_EVENT_WIFI_STA_START) {
+      WiFi.setTxPower(WIFI_POWER_11dBm);
+    } else if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+      Serial.printf("[Wi-Fi Event] Disconnected. Reason: %d\n", info.wifi_sta_disconnected.reason);
+    } else if (event == ARDUINO_EVENT_WIFI_STA_CONNECTED) {
+      Serial.println("[Wi-Fi Event] Associated with AP!");
+    } else if (event == ARDUINO_EVENT_WIFI_STA_GOT_IP) {
+      Serial.printf("[Wi-Fi Event] Got IP: %s\n", IPAddress(info.got_ip.ip_info.ip.addr).toString().c_str());
+    }
+  });
+
+  String customSsid = prefs.getString("ssid", "");
+  String customPass = prefs.getString("pass", "");
+  if (customSsid.length() > 0) {
+    wifiMulti.addAP(customSsid.c_str(), customPass.c_str());
+    Serial.printf("[BCO-SENTRY] Registered NVS Wi-Fi AP: '%s'\n", customSsid.c_str());
+  }
+
+  if (strcmp(WIFI_PRIMARY_PASS, "CHANGE_ME_WIFI_PASSWORD") != 0) {
+    wifiMulti.addAP(WIFI_PRIMARY_SSID, WIFI_PRIMARY_PASS);
+  }
+  wifiMulti.addAP(WIFI_SECONDARY_SSID, WIFI_SECONDARY_PASS);
+
+  if (customSsid.length() > 0) {
+    Serial.printf("[BCO-SENTRY] Connecting directly to NVS Wi-Fi '%s' (TX=11dBm, PMF off)...\n", customSsid.c_str());
+    WiFi.begin(customSsid.c_str(), customPass.c_str(), 0, NULL, false);
+    wifi_config_t conf;
+    if (esp_wifi_get_config(WIFI_IF_STA, &conf) == ESP_OK) {
+      conf.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+      conf.sta.pmf_cfg.capable = false;
+      conf.sta.pmf_cfg.required = false;
+      esp_wifi_set_config(WIFI_IF_STA, &conf);
+    }
+    esp_wifi_connect();
+  } else {
+    Serial.println("[BCO-SENTRY] Starting WiFiMulti scan/connect...");
+    wifiMulti.run(6000);
+  }
+  printDiagnostics();
+}
+
+// -----------------------------------------------------------------------------------
+// MAIN EXECUTION LOOP
+// -----------------------------------------------------------------------------------
+void loop() {
+  unsigned long currentMillis = millis();
+
+  // Always process serial commands even when Wi-Fi is disconnected
+  handleSerialCommands();
+
+  // 1. Check Wi-Fi Connection State (let AutoReconnect work cleanly; fallback WiFiMulti after 30s)
+  if (WiFi.status() != WL_CONNECTED) {
+    if (currentMillis - lastWifiCheckMillis >= 15000) {
+      lastWifiCheckMillis = currentMillis;
+      wifiRetryCount++;
+      String customSsid = prefs.getString("ssid", "");
+      if (customSsid.length() == 0 || wifiRetryCount >= 2) {
+        Serial.println("[BCO-SENTRY] Retrying Wi-Fi via WiFiMulti fallback...");
+        wifiMulti.run(6000);
+      } else {
+        Serial.printf("[BCO-SENTRY] Waiting for '%s' (status=%d)...\n", customSsid.c_str(), WiFi.status());
+      }
+    }
+    if (currentMillis - lastLedBlinkMillis >= 100) {
+      lastLedBlinkMillis = currentMillis;
+      ledState = !ledState;
+      digitalWrite(PIN_STATUS_LED, ledState); // Rapid flashing when disconnected
+    }
+    return;
+  }
+
+  wifiRetryCount = 0;
+
+  if (!udpStarted) {
+    udpClient.begin(UDP_PORT);
+    udpStarted = true;
+  }
+
+  // 2. FAST-PATH DROP DETECTION (Checked on EVERY loop cycle)
+  uint32_t mvInstant = readInstantSenseMv();
+  float vSenseInstant = mvInstant / 1000.0f;
+
+  if (mvInstant < V_SENSE_DROP_MV) {
+    if (currentGridState == 1 || !emergencyBurstSent) {
+      currentGridState = 0;
+      emergencyBurstSent = true;
+      sendEmergencyMainsFailBurst(vSenseInstant, WiFi.RSSI());
+    }
+  } else {
+    if (currentGridState == 0 && mvInstant > V_SENSE_RECOVER_MV) {
+      currentGridState = 1;
+      emergencyBurstSent = false;
+      Serial.println("[BCO-SENTRY] AC Mains Restored!");
+    }
+  }
+
+  // 3. ROUTINE TELEMETRY (4Hz, Every 250 ms when Mains Healthy)
+  if (currentMillis - lastHeartbeatMillis >= HEARTBEAT_INTERVAL) {
+    lastHeartbeatMillis = currentMillis;
+
+    uint32_t filteredMv = getFilteredSenseMv();
+    float vSenseRoutine = filteredMv / 1000.0f;
+    int rssi = WiFi.RSSI();
+
+    if (currentGridState == 1) {
+      char routinePayload[192];
+      snprintf(
+        routinePayload,
+        sizeof(routinePayload),
+        "{\"node\": \"BCO_SENTRY_HW\", \"seq\": %u, \"grid_state\": 1, \"v_sense\": %.3f, \"rssi\": %d, \"uptime_ms\": %lu}",
+        packetSequence++,
+        vSenseRoutine,
+        rssi,
+        currentMillis
+      );
+
+      sendUdpDualPath(routinePayload);
+
+      // Toggle status LED on each routine heartbeat
+      ledState = !ledState;
+      digitalWrite(PIN_STATUS_LED, ledState);
+    }
+  }
+}
