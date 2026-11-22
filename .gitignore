@@ -5,6 +5,13 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 
+# Firmware secrets (NEVER commit)
+firmware/bco_sentry_esp32c3/wifi_secrets.h
+.env
+.env.*
+*.key
+*.pem
+
 # Runtime logs & temp
 logs/
 *.log
