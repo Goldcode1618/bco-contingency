@@ -1,0 +1,27 @@
+{
+  "title": "BCO-CONTINGENCY: Autonomous Mains-Collapse Detection Hardware and Three-Path Graceful Workstation Orchestrator",
+  "description": "High-speed autonomous blackout mitigation architecture pairing a pre-diode voltage collapse hardware sentry with a 3-path contingency daemon for deterministic data preservation and graceful shutdown.",
+  "upload_type": "software",
+  "license": "Apache-2.0",
+  "creators": [
+    {
+      "name": "Wibisono, Ahmad Rifa'i",
+      "affiliation": "Department of Electrical Engineering, Universitas Muhammadiyah Prof. DR. HAMKA (UHAMKA)",
+      "orcid": "0009-0001-0120-5791"
+    }
+  ],
+  "keywords": [
+    "Blackout Contingency",
+    "Embedded Hardware",
+    "Mains Sensing",
+    "KiCad",
+    "Graceful Shutdown"
+  ],
+  "related_identifiers": [
+    {
+      "identifier": "https://github.com/Goldcode1618/bco-contingency",
+      "relation": "isSupplementTo",
+      "scheme": "url"
+    }
+  ]
+}

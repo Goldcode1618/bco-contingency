@@ -1,0 +1,18 @@
+cff-version: 1.2.0
+title: "BCO-CONTINGENCY: Autonomous Mains-Collapse Detection Hardware and Three-Path Graceful Workstation Orchestrator"
+message: "If you use this hardware mains-sensing module or contingency orchestration daemon in your research, please cite this repository."
+type: software
+authors:
+  - family-names: "Wibisono"
+    given-names: "Ahmad Rifa'i"
+    orcid: "https://orcid.org/0009-0001-0120-5791"
+    affiliation: "Universitas Muhammadiyah Prof. DR. HAMKA (UHAMKA)"
+repository-code: "https://github.com/Goldcode1618/bco-contingency"
+license: "Apache-2.0"
+keywords:
+  - "Blackout Contingency"
+  - "Embedded Hardware"
+  - "Mains Sensing"
+  - "Fail-Safe Orchestration"
+  - "KiCad"
+  - "Graceful Shutdown"
