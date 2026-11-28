@@ -38,7 +38,7 @@ from tray_indicator import SystemTrayIndicator
 try:
     from version import BCO_VERSION, BCO_DISPLAY_NAME
 except ImportError:
-    BCO_VERSION = "1.1.0"
+    BCO_VERSION = "1.1.1"
     BCO_DISPLAY_NAME = f"BCO v{BCO_VERSION} (AM5 Sovereign)"
 
 logger = logging.getLogger("BCO.Daemon")
@@ -709,6 +709,7 @@ class MasterDaemon:
             )
             raw_popup_pos = "bottom_right"
         self.popup_position = raw_popup_pos
+        self.wake_display_on_countdown = bool(self.config.get("wake_display_on_countdown", True))
 
         self.disconnect_verify_sec = float(self.config.get("disconnect_verify_seconds", 3.0))
         self.fast_path_verify_sec = float(self.config.get("fast_path_verify_seconds", 0.4))
@@ -1001,6 +1002,7 @@ class MasterDaemon:
             "countdown_seconds": 15,
             "presence_prompt_mode": "interactive_corner_prompt",
             "popup_position": "bottom_right",
+            "wake_display_on_countdown": True,
             "disconnect_verify_seconds": 3.0,
             "fast_path_verify_seconds": 0.4,
             "post_mitigation_flush_seconds": 2.0,
@@ -1055,6 +1057,7 @@ class MasterDaemon:
             "enable_os_shutdown": self.enable_os_shutdown,
             "browser_close_mode": self.browser_close_mode,
             "countdown_seconds": self.countdown_seconds,
+            "wake_display_on_countdown": self.wake_display_on_countdown,
             "countdown_recovery_heartbeats_required": self.countdown_recovery_heartbeats_required,
             "system_suspended": self.system_suspended,
             "in_resume_grace": time.perf_counter() < self.resume_grace_until,
@@ -1750,7 +1753,11 @@ class MasterDaemon:
             self.auditor.record_event(
                 "PHASE_1_GUI",
                 "COUNTDOWN_STARTED",
-                {"seconds": self.countdown_seconds, "position": self.popup_position},
+                {
+                    "seconds": self.countdown_seconds,
+                    "position": self.popup_position,
+                    "wake_display": self.wake_display_on_countdown,
+                },
             )
 
             countdown_started_at = time.perf_counter()
@@ -1777,6 +1784,7 @@ class MasterDaemon:
                         recovery_check_fn=recovery_fn,
                         stop_check_fn=stop_fn,
                         position=self.popup_position,
+                        wake_display=self.wake_display_on_countdown,
                     )
                 except TypeError:
                     # Compatibility if a unit test monkeypatches run_countdown_modal with legacy signature
@@ -2134,6 +2142,7 @@ class MasterDaemon:
             f"RequireHeartbeatToArm={self.require_heartbeat_to_arm}, AllowPathC={self.allow_path_c_trigger}, "
             f"Gateway={self.gateway_ip}, UDP={self.udp_port}, Countdown={self.countdown_seconds}s, "
             f"PresenceMode={self.presence_prompt_mode}, PopupPos={self.popup_position}, "
+            f"WakeDisplay={self.wake_display_on_countdown}, "
             f"DryRun={self.dry_run}, EnableShutdown={self.enable_os_shutdown}"
         )
         if self.presence_prompt_mode == "interactive_corner_prompt" and sys.platform == "win32":

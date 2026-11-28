@@ -1,8 +1,8 @@
 {
   "name": "Blackout Contingency Orchestrator (BCO)",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "edition": "AM5 Sovereign",
-  "release_date": "2026-11-28",
+  "release_date": "2026-11-29",
   "target_host": "GOLDENRATIO1618",
   "hardware_node": "ESP32-C3 Sentry (UDP 50505)",
   "status": "PRODUCTION_READY",

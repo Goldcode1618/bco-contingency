@@ -35,7 +35,7 @@ from rich import box
 try:
     from version import BCO_VERSION
 except ImportError:
-    BCO_VERSION = "1.1.0"
+    BCO_VERSION = "1.1.1"
 
 # Ensure UTF-8 output on Windows terminal
 try:

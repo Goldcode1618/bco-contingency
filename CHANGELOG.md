@@ -4,6 +4,19 @@ Semua perubahan penting pada proyek **Blackout Contingency Orchestrator (BCO)** 
 
 ---
 
+## [1.1.1] - 2026-11-29 — Auto-Wake Display on Countdown
+
+### Ditambahkan & Diperbaiki
+- **Auto-Wake Display Saat Countdown (`wake_display_on_countdown: true`)**: Menambahkan mekanisme Win32 tiga lapis di `src/gui_countdown.py` (`wake_display_for_alert()` & `release_display_wake()`):
+  1. `SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED)` untuk membangunkan & menjaga display menyala selama jendela konfirmasi 20 detik tampil.
+  2. Zero-drift `SendInput` (`dx=+1/-1, dy=0`, `MOUSEEVENTF_MOVE`) untuk membangunkan panel/DPMS Windows 11 tanpa menggeser kursor.
+  3. Non-blocking `SendMessageTimeoutW(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, -1, SMTO_ABORTIFHUNG, 250ms)` serta `self.root.lift()` agar popup langsung muncul di atas layar.
+- **Pelepasan Aman di `finally:`**: `run_countdown_modal()` selalu memanggil `release_display_wake()` (`SetThreadExecutionState(ES_CONTINUOUS)`) pada thread yang sama ketika modal ditutup maupun saat fallback `TclError`.
+- **Konfigurasi & Telemetri**: Menambahkan `"wake_display_on_countdown": true` di `config/orchestrator_config.json`, `bco_live_state.json`, dan payload audit `PHASE_1_GUI` (`COUNTDOWN_STARTED`).
+- **Suite Simulasi Otomatis**: Diperluas dari `104 passed` menjadi **`108 passed`** (penambahan uji triple-layer Win32 display wake, resilience non-Windows/error, cleanup `finally:`, serta simulasi end-to-end daemon saat Display Off).
+
+---
+
 ## [1.1.0] - 2026-11-28 — Sleep/Resume Awareness & Crash-Prevention
 
 ### Ditambahkan & Diperkeras

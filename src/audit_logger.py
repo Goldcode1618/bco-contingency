@@ -16,7 +16,7 @@ from typing import Dict, Any, List, Optional
 try:
     from version import BCO_VERSION
 except ImportError:
-    BCO_VERSION = "1.1.0"
+    BCO_VERSION = "1.1.1"
 
 DEFAULT_LOG_MAX_BYTES = 5 * 1024 * 1024
 

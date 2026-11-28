@@ -17,7 +17,7 @@ from typing import Callable, Dict, Any, Optional
 try:
     from version import BCO_VERSION
 except ImportError:
-    BCO_VERSION = "1.1.0"
+    BCO_VERSION = "1.1.1"
 
 logger = logging.getLogger("BCO.Tray")
 

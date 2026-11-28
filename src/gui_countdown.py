@@ -10,7 +10,7 @@ import sys
 import threading
 import tkinter as tk
 from tkinter import font as tkfont
-from typing import Callable, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 
 try:
     import winsound
@@ -27,6 +27,17 @@ POPUP_MARGIN = 16
 SPI_GETWORKAREA = 0x0030
 VALID_POPUP_POSITIONS = ("bottom_right", "center")
 
+ES_CONTINUOUS = 0x80000000
+ES_SYSTEM_REQUIRED = 0x00000001
+ES_DISPLAY_REQUIRED = 0x00000002
+INPUT_MOUSE = 0
+MOUSEEVENTF_MOVE = 0x0001
+HWND_BROADCAST = 0xFFFF
+WM_SYSCOMMAND = 0x0112
+SC_MONITORPOWER = 0xF170
+SMTO_ABORTIFHUNG = 0x0002
+DISPLAY_WAKE_TIMEOUT_MS = 250
+
 
 class _RECT(ctypes.Structure):
     _fields_ = [
@@ -35,6 +46,127 @@ class _RECT(ctypes.Structure):
         ("right", ctypes.c_long),
         ("bottom", ctypes.c_long),
     ]
+
+
+class _MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", ctypes.c_long),
+        ("dy", ctypes.c_long),
+        ("mouseData", ctypes.c_ulong),
+        ("dwFlags", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+class _KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", ctypes.c_ushort),
+        ("wScan", ctypes.c_ushort),
+        ("dwFlags", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+class _HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [
+        ("uMsg", ctypes.c_ulong),
+        ("wParamL", ctypes.c_ushort),
+        ("wParamH", ctypes.c_ushort),
+    ]
+
+
+class _INPUT_UNION(ctypes.Union):
+    _fields_ = [
+        ("mi", _MOUSEINPUT),
+        ("ki", _KEYBDINPUT),
+        ("hi", _HARDWAREINPUT),
+    ]
+
+
+class _INPUT(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_ulong),
+        ("union", _INPUT_UNION),
+    ]
+
+
+def wake_display_for_alert() -> Dict[str, Any]:
+    """
+    Triple-layer non-blocking Win32 display wake before showing the presence countdown card.
+    Returns diagnostic flags and never raises so blackout mitigation is never blocked.
+    """
+    result: Dict[str, Any] = {
+        "supported": False,
+        "execution_state_set": False,
+        "send_input_events": 0,
+        "monitor_power_sent": False,
+        "errors": [],
+    }
+    if sys.platform != "win32":
+        return result
+
+    result["supported"] = True
+
+    try:
+        prev = ctypes.windll.kernel32.SetThreadExecutionState(
+            ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED
+        )
+        result["execution_state_set"] = bool(prev)
+    except Exception as exc:
+        result["errors"].append(f"SetThreadExecutionState:{type(exc).__name__}:{exc}")
+
+    try:
+        inputs = (_INPUT * 2)()
+        inputs[0].type = INPUT_MOUSE
+        inputs[0].union.mi.dx = 1
+        inputs[0].union.mi.dy = 0
+        inputs[0].union.mi.dwFlags = MOUSEEVENTF_MOVE
+        inputs[1].type = INPUT_MOUSE
+        inputs[1].union.mi.dx = -1
+        inputs[1].union.mi.dy = 0
+        inputs[1].union.mi.dwFlags = MOUSEEVENTF_MOVE
+        sent = ctypes.windll.user32.SendInput(2, ctypes.byref(inputs), ctypes.sizeof(_INPUT))
+        result["send_input_events"] = int(sent)
+    except Exception as exc:
+        result["errors"].append(f"SendInput:{type(exc).__name__}:{exc}")
+
+    try:
+        res_val = ctypes.c_size_t(0)
+        ok = ctypes.windll.user32.SendMessageTimeoutW(
+            ctypes.c_void_p(HWND_BROADCAST),
+            ctypes.c_uint(WM_SYSCOMMAND),
+            ctypes.c_size_t(SC_MONITORPOWER),
+            ctypes.c_ssize_t(-1),
+            ctypes.c_uint(SMTO_ABORTIFHUNG),
+            ctypes.c_uint(DISPLAY_WAKE_TIMEOUT_MS),
+            ctypes.byref(res_val),
+        )
+        result["monitor_power_sent"] = bool(ok)
+    except Exception as exc:
+        result["errors"].append(f"SendMessageTimeoutW:{type(exc).__name__}:{exc}")
+
+    logger.info(
+        "Display wake attempted before countdown "
+        f"(exec_state={result['execution_state_set']}, "
+        f"send_input={result['send_input_events']}, "
+        f"monitor_power={result['monitor_power_sent']}, "
+        f"errors={len(result['errors'])})"
+    )
+    return result
+
+
+def release_display_wake() -> bool:
+    """Clears thread ES_DISPLAY_REQUIRED state after the countdown modal finishes."""
+    if sys.platform != "win32":
+        return False
+    try:
+        res = ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS)
+        return bool(res)
+    except Exception as exc:
+        logger.debug(f"Failed to release display wake state: {exc}")
+        return False
 
 
 def format_subtitle_for_reason(trigger_reason: str = "") -> str:
@@ -197,6 +329,10 @@ class CountdownModal:
         self.root.protocol("WM_DELETE_WINDOW", self._on_close_attempt)
 
         self._build_widgets()
+        try:
+            self.root.lift()
+        except Exception:
+            pass
 
     def _ignore_key(self, event=None) -> str:
         """Explicitly absorbs accidental keystrokes without altering modal state."""
@@ -464,12 +600,19 @@ def run_countdown_modal(
     recovery_check_fn: Optional[Callable[[], bool]] = None,
     stop_check_fn: Optional[Callable[[], bool]] = None,
     position: str = "bottom_right",
+    wake_display: bool = True,
 ) -> str:
     """
     Fail-safe wrapper to invoke the admin presence confirmation popup.
+    Optionally wakes a turned-off Windows display before presenting the modal and
+    always releases ES_DISPLAY_REQUIRED in a finally block on the same thread.
     On any GUI failure (TclError, headless session, missing display), logs a warning
     and falls back to 'EXPIRED' so blackout mitigation still executes.
     """
+    display_wake_engaged = False
+    if wake_display:
+        wake_display_for_alert()
+        display_wake_engaged = True
     try:
         modal = CountdownModal(
             countdown_seconds=countdown_seconds,
@@ -485,6 +628,9 @@ def run_countdown_modal(
             f"Countdown GUI failed ({type(exc).__name__}: {exc}); falling back to EXPIRED for fail-safe mitigation."
         )
         return "EXPIRED"
+    finally:
+        if display_wake_engaged:
+            release_display_wake()
 
 
 if __name__ == "__main__":

@@ -423,7 +423,7 @@ class TestCountdownDynamicFormatting:
     def test_tray_format_mode_label_and_v1_version_branding(self):
         from src.tray_indicator import format_mode_label, BCO_VERSION
 
-        assert BCO_VERSION == "1.1.0"
+        assert BCO_VERSION == "1.1.1"
         assert "DRY-RUN" in format_mode_label({"dry_run": True, "enable_os_shutdown": False})
         assert "Shutdown OFF" in format_mode_label({"dry_run": False, "enable_os_shutdown": False})
         assert "Full Shutdown Aktif" in format_mode_label({"dry_run": False, "enable_os_shutdown": True})
@@ -466,4 +466,139 @@ class TestCountdownDynamicFormatting:
         resume_snap = {"contingency_state": "POST_RESUME_GRACE (1/3)", "sentry_connected": False, "dry_run": False}
         assert resolve_tray_state_key(resume_snap) == "VERIFYING"
         assert "Bangun Sleep..." in build_tray_tooltip(resume_snap)
+
+    def test_wake_display_for_alert_and_release_windows_triple_layer(self):
+        import ctypes
+        from src.gui_countdown import (
+            DISPLAY_WAKE_TIMEOUT_MS,
+            ES_CONTINUOUS,
+            ES_DISPLAY_REQUIRED,
+            ES_SYSTEM_REQUIRED,
+            HWND_BROADCAST,
+            MOUSEEVENTF_MOVE,
+            SC_MONITORPOWER,
+            SMTO_ABORTIFHUNG,
+            WM_SYSCOMMAND,
+            _INPUT,
+            release_display_wake,
+            wake_display_for_alert,
+        )
+
+        # Verify x64 / platform pointer-aligned INPUT size (40 bytes on 64-bit, 28 on 32-bit)
+        expected_size = 40 if ctypes.sizeof(ctypes.c_void_p) == 8 else 28
+        assert ctypes.sizeof(_INPUT) == expected_size
+
+        fake_kernel32 = MagicMock()
+        fake_kernel32.SetThreadExecutionState.return_value = ES_CONTINUOUS
+        fake_user32 = MagicMock()
+        captured_inputs = []
+
+        def fake_send_input(n_inputs, p_inputs, cb_size):
+            arr = ctypes.cast(p_inputs, ctypes.POINTER(_INPUT * n_inputs)).contents
+            for item in arr:
+                captured_inputs.append((item.type, item.union.mi.dx, item.union.mi.dy, item.union.mi.dwFlags))
+            return n_inputs
+
+        fake_user32.SendInput.side_effect = fake_send_input
+        fake_user32.SendMessageTimeoutW.return_value = 1
+
+        with patch("src.gui_countdown.sys.platform", "win32"), \
+             patch("src.gui_countdown.ctypes.windll", create=True) as mock_windll:
+            mock_windll.kernel32 = fake_kernel32
+            mock_windll.user32 = fake_user32
+
+            wake_res = wake_display_for_alert()
+            rel_res = release_display_wake()
+
+        assert wake_res["supported"] is True
+        assert wake_res["execution_state_set"] is True
+        assert wake_res["send_input_events"] == 2
+        assert wake_res["monitor_power_sent"] is True
+        assert wake_res["errors"] == []
+        assert rel_res is True
+
+        assert fake_kernel32.SetThreadExecutionState.call_args_list[0].args == (
+            ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED,
+        )
+        assert fake_kernel32.SetThreadExecutionState.call_args_list[1].args == (ES_CONTINUOUS,)
+        assert captured_inputs == [
+            (0, 1, 0, MOUSEEVENTF_MOVE),
+            (0, -1, 0, MOUSEEVENTF_MOVE),
+        ]
+        assert sum(dx for _, dx, _, _ in captured_inputs) == 0
+
+        smt_args = fake_user32.SendMessageTimeoutW.call_args.args
+        assert smt_args[0].value == HWND_BROADCAST
+        assert smt_args[1].value == WM_SYSCOMMAND
+        assert smt_args[2].value == SC_MONITORPOWER
+        assert smt_args[3].value == -1
+        assert smt_args[4].value == SMTO_ABORTIFHUNG
+        assert smt_args[5].value == DISPLAY_WAKE_TIMEOUT_MS
+
+    def test_wake_display_non_windows_and_win32_failure_never_raises(self):
+        from src.gui_countdown import release_display_wake, wake_display_for_alert
+
+        with patch("src.gui_countdown.sys.platform", "linux"):
+            res = wake_display_for_alert()
+            assert res == {
+                "supported": False,
+                "execution_state_set": False,
+                "send_input_events": 0,
+                "monitor_power_sent": False,
+                "errors": [],
+            }
+            assert release_display_wake() is False
+
+        fake_kernel32 = MagicMock()
+        fake_kernel32.SetThreadExecutionState.side_effect = OSError("kernel32 unavailable")
+        fake_user32 = MagicMock()
+        fake_user32.SendInput.side_effect = RuntimeError("send_input failed")
+        fake_user32.SendMessageTimeoutW.side_effect = TimeoutError("broadcast blocked")
+
+        with patch("src.gui_countdown.sys.platform", "win32"), \
+             patch("src.gui_countdown.ctypes.windll", create=True) as mock_windll:
+            mock_windll.kernel32 = fake_kernel32
+            mock_windll.user32 = fake_user32
+
+            res_err = wake_display_for_alert()
+            rel_err = release_display_wake()
+
+        assert res_err["supported"] is True
+        assert len(res_err["errors"]) == 3
+        assert rel_err is False
+
+    def test_run_countdown_modal_wakes_and_releases_display_even_on_tclerror(self):
+        import tkinter as tk
+        from src.gui_countdown import run_countdown_modal
+
+        mock_modal = MagicMock()
+        mock_modal.run.return_value = "CANCELLED"
+
+        with patch("src.gui_countdown.wake_display_for_alert") as mock_wake, \
+             patch("src.gui_countdown.release_display_wake") as mock_release, \
+             patch("src.gui_countdown.CountdownModal", return_value=mock_modal):
+            res_ok = run_countdown_modal(countdown_seconds=10, wake_display=True)
+
+        assert res_ok == "CANCELLED"
+        mock_wake.assert_called_once()
+        mock_release.assert_called_once()
+
+        with patch("src.gui_countdown.wake_display_for_alert") as mock_wake, \
+             patch("src.gui_countdown.release_display_wake") as mock_release, \
+             patch("src.gui_countdown.CountdownModal", side_effect=tk.TclError("no display")):
+            res_err = run_countdown_modal(countdown_seconds=10, wake_display=True)
+
+        assert res_err == "EXPIRED"
+        mock_wake.assert_called_once()
+        mock_release.assert_called_once()
+
+        with patch("src.gui_countdown.wake_display_for_alert") as mock_wake, \
+             patch("src.gui_countdown.release_display_wake") as mock_release, \
+             patch("src.gui_countdown.CountdownModal", return_value=mock_modal):
+            res_no_wake = run_countdown_modal(countdown_seconds=10, wake_display=False)
+
+        assert res_no_wake == "CANCELLED"
+        mock_wake.assert_not_called()
+        mock_release.assert_not_called()
+
 

@@ -1159,15 +1159,15 @@ class TestCountdownFlickerRecoveryAndAutostart:
     def test_bco_v1_metadata_files_and_root_vbs_forwarder(self):
         from src.version import BCO_VERSION
 
-        assert BCO_VERSION == "1.1.0"
+        assert BCO_VERSION == "1.1.1"
         repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         ver_json = json.load(open(os.path.join(repo_root, "BCO_VERSION.json"), "r", encoding="utf-8-sig"))
-        assert ver_json["version"] == "1.1.0"
+        assert ver_json["version"] == "1.1.1"
         assert ver_json["status"] == "PRODUCTION_READY"
 
         for doc_name in ("README.md", "CHANGELOG.md", "CITATION.cff", ".zenodo.json"):
             content = open(os.path.join(repo_root, doc_name), "r", encoding="utf-8-sig").read()
-            assert "1.1.0" in content, f"{doc_name} missing 1.1.0"
+            assert "1.1.1" in content, f"{doc_name} missing 1.1.1"
 
         root_vbs = open(os.path.join(repo_root, "run_bco_silent.vbs"), "r", encoding="utf-8-sig").read()
         assert "Option Explicit" in root_vbs
@@ -1200,16 +1200,16 @@ class TestCountdownFlickerRecoveryAndAutostart:
 
         jsonl_entries = [json.loads(ln) for ln in open(log_dir / "bco_history.jsonl", "r", encoding="utf-8") if ln.strip()]
         assert len(jsonl_entries) == 3
-        assert all(e["bco_version"] == "1.1.0" for e in jsonl_entries)
+        assert all(e["bco_version"] == "1.1.1" for e in jsonl_entries)
 
         history_text = (log_dir / "bco_history.log").read_text(encoding="utf-8")
-        assert "[v1.1.0]" in history_text
+        assert "[v1.1.1]" in history_text
 
         auditor = AuditLogger(log_dir=str(log_dir), dry_run=False)
         auditor.record_event("PHASE_1_GUI", "TEST_EVENT", {"ok": True})
         report_path = auditor.save_report()
         audit_data = json.load(open(report_path, "r", encoding="utf-8-sig"))
-        assert audit_data["bco_version"] == "1.1.0"
+        assert audit_data["bco_version"] == "1.1.1"
 
         # Test size-based rotation into archive/
         oversized = log_dir / "oversized_sample.log"
@@ -1240,7 +1240,7 @@ class TestCountdownFlickerRecoveryAndAutostart:
         assert cli_payload["total_real_shutdowns"] == 1
         md_file = log_dir / "BCO_History_Summary.md"
         assert md_file.exists()
-        assert "BCO v1.1.0" in md_file.read_text(encoding="utf-8")
+        assert "BCO v1.1.1" in md_file.read_text(encoding="utf-8")
 
     def test_local_config_overlay_overrides_safe_public_defaults(self, tmp_path):
         # 1. Without local override -> stays safe default
@@ -1505,6 +1505,73 @@ class TestSleepResumeProtection:
         payload = json.loads(res.stdout)
         assert payload["total_sleep_suspends"] == 1
         assert payload["total_sleep_resumes"] == 1
+
+    def test_display_off_countdown_wakes_display_and_releases_on_cancel_or_expire(self, tmp_path):
+        # 1. Default wake_display_on_countdown=True triggers triple-layer wake and releases on CANCELLED
+        d_cancel = _make_isolated_daemon(tmp_path / "cancel_case", extra_cfg={"dry_run": True})
+        assert d_cancel.wake_display_on_countdown is True
+        assert d_cancel.build_live_snapshot()["wake_display_on_countdown"] is True
+
+        modal_cancel = MagicMock()
+        modal_cancel.run.return_value = "CANCELLED"
+        with patch("gui_countdown.CountdownModal", return_value=modal_cancel), \
+             patch("gui_countdown.wake_display_for_alert") as mock_wake, \
+             patch("gui_countdown.release_display_wake") as mock_release:
+            res_cancel = d_cancel.trigger_mitigation_pipeline(
+                trigger_reason="VERIFIED_PATH_C_SENTRY_DISCONNECTED",
+                respect_cooldown=False,
+            )
+
+        assert res_cancel is False
+        mock_wake.assert_called_once()
+        mock_release.assert_called_once()
+
+        # 2. EXPIRED path wakes display, completes dry-run mitigation, records wake_display=True in audit, and releases
+        d_expire = _make_isolated_daemon(tmp_path / "expire_case", extra_cfg={"dry_run": True})
+        modal_expire = MagicMock()
+        modal_expire.run.return_value = "EXPIRED"
+        with patch("gui_countdown.CountdownModal", return_value=modal_expire), \
+             patch("gui_countdown.wake_display_for_alert") as mock_wake, \
+             patch("gui_countdown.release_display_wake") as mock_release, \
+             patch("src.bco_daemon.execute_office_rescue", return_value={"status": "COMPLETED", "total_documents_saved": 0, "total_errors": 0}), \
+             patch("src.bco_daemon.mitigate_processes", return_value={"status": "COMPLETED", "mitigated_count": 0, "mandatory_endtask_count": 0, "escalated_terminated_count": 0, "remaining_endtask_count": 0}):
+            res_expire = d_expire.trigger_mitigation_pipeline(
+                trigger_reason="VERIFIED_PATH_C_SENTRY_DISCONNECTED",
+                respect_cooldown=False,
+            )
+
+        assert res_expire is True
+        mock_wake.assert_called_once()
+        mock_release.assert_called_once()
+        audit_reports = list((tmp_path / "expire_case" / "backup" / "Logs").glob("BCO_Audit_*.json"))
+        assert len(audit_reports) == 1
+        audit_data = json.loads(audit_reports[0].read_text(encoding="utf-8-sig"))
+        countdown_events = [
+            ev for ev in audit_data["timeline"]
+            if ev["phase"] == "PHASE_1_GUI" and ev["event"] == "COUNTDOWN_STARTED"
+        ]
+        assert len(countdown_events) == 1
+        assert countdown_events[0]["details"]["wake_display"] is True
+
+        # 3. Config opt-out wake_display_on_countdown=False skips wake & release completely
+        d_off = _make_isolated_daemon(
+            tmp_path / "optout_case",
+            extra_cfg={"dry_run": True, "wake_display_on_countdown": False},
+        )
+        assert d_off.wake_display_on_countdown is False
+        assert d_off.build_live_snapshot()["wake_display_on_countdown"] is False
+        with patch("gui_countdown.CountdownModal", return_value=modal_cancel), \
+             patch("gui_countdown.wake_display_for_alert") as mock_wake, \
+             patch("gui_countdown.release_display_wake") as mock_release:
+            res_off = d_off.trigger_mitigation_pipeline(
+                trigger_reason="VERIFIED_PATH_C_SENTRY_DISCONNECTED",
+                respect_cooldown=False,
+            )
+
+        assert res_off is False
+        mock_wake.assert_not_called()
+        mock_release.assert_not_called()
+
 
 
 
