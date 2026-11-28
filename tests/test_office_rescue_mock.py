@@ -220,3 +220,48 @@ class TestOfficeRescueMock:
         assert summary["total_errors"] == 0
         assert "powerpoint" in summary["details"]
         assert summary["details"]["powerpoint"]["saved_documents"] == ["pres1.pptx"]
+
+    @patch("win32com.client.GetObject")
+    def test_word_excel_ppt_save_failure_falls_back_to_local_backup(self, mock_get_obj, temp_backup_dir):
+        """If direct Save() fails (e.g., OneDrive/Read-Only during blackout), SaveAs2/SaveAs fallback saves locally."""
+        # Word fallback
+        w_app = MagicMock()
+        w_doc = MagicMock(Name="CloudDoc.docx", Saved=False, Path=r"C:\OneDrive", FullName=r"C:\OneDrive\CloudDoc.docx")
+        w_doc.Save.side_effect = com_error(None, None, ("Network path unreachable",), None)
+        w_app.Documents.Count = 1
+        w_app.Documents.Item.return_value = w_doc
+        mock_get_obj.return_value = w_app
+        res_w = rescue_word_documents(backup_dir=temp_backup_dir, dry_run=False)
+        assert len(res_w["saved_documents"]) == 1
+        assert len(res_w["fallback_saved"]) == 1
+        assert "Word_Fallback_" in res_w["fallback_saved"][0]
+        assert len(res_w["errors"]) == 0
+        w_doc.SaveAs2.assert_called_once()
+
+        # Excel fallback
+        e_app = MagicMock()
+        e_wb = MagicMock(Name="CloudBook.xlsx", Saved=False, Path=r"C:\OneDrive", FullName=r"C:\OneDrive\CloudBook.xlsx")
+        e_wb.Save.side_effect = com_error(None, None, ("Read-only workbook",), None)
+        e_app.Workbooks.Count = 1
+        e_app.Workbooks.Item.return_value = e_wb
+        mock_get_obj.return_value = e_app
+        res_e = rescue_excel_documents(backup_dir=temp_backup_dir, dry_run=False)
+        assert len(res_e["saved_documents"]) == 1
+        assert len(res_e["fallback_saved"]) == 1
+        assert "Excel_Fallback_" in res_e["fallback_saved"][0]
+        assert len(res_e["errors"]) == 0
+        e_wb.SaveAs.assert_called_once()
+
+        # PowerPoint fallback
+        p_app = MagicMock()
+        p_pres = MagicMock(Name="CloudDeck.pptx", Saved=False, Path=r"C:\OneDrive", FullName=r"C:\OneDrive\CloudDeck.pptx")
+        p_pres.Save.side_effect = com_error(None, None, ("Read-only presentation",), None)
+        p_app.Presentations.Count = 1
+        p_app.Presentations.Item.return_value = p_pres
+        mock_get_obj.return_value = p_app
+        res_p = rescue_powerpoint_documents(backup_dir=temp_backup_dir, dry_run=False)
+        assert len(res_p["saved_documents"]) == 1
+        assert len(res_p["fallback_saved"]) == 1
+        assert "PPT_Fallback_" in res_p["fallback_saved"][0]
+        assert len(res_p["errors"]) == 0
+        p_pres.SaveAs.assert_called_once()

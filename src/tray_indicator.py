@@ -9,9 +9,15 @@ Uses native Win32 Shell_NotifyIcon via pywin32 + Pillow (no external tray packag
 import os
 import sys
 import time
+import ctypes
 import logging
 import threading
 from typing import Callable, Dict, Any, Optional
+
+try:
+    from version import BCO_VERSION
+except ImportError:
+    BCO_VERSION = "1.0.0"
 
 logger = logging.getLogger("BCO.Tray")
 
@@ -36,6 +42,10 @@ TIMER_REFRESH_MS = 2000
 CMD_SHOW_BALLOON = 2001
 CMD_OPEN_LOG = 2002
 CMD_STOP_DAEMON = 2003
+CMD_OPEN_HISTORY = 2004
+CMD_OPEN_LOG_FOLDER = 2005
+WM_QUERYENDSESSION = getattr(win32con, "WM_QUERYENDSESSION", 0x0011) if win32con else 0x0011
+WM_ENDSESSION = getattr(win32con, "WM_ENDSESSION", 0x0016) if win32con else 0x0016
 
 STATE_COLORS = {
     "STANDBY": ("#2980b9", "#ecf0f1"),    # Blue: Waiting for ESP32
@@ -43,6 +53,15 @@ STATE_COLORS = {
     "VERIFYING": ("#f39c12", "#1a1a1a"),  # Amber: Verifying disconnect / Cooldown
     "ALERT": ("#e74c3c", "#ffffff"),      # Red: Blackout / Countdown Active
 }
+
+
+def format_mode_label(snapshot: Dict[str, Any]) -> str:
+    """Formats a clear 3-tier execution mode string from live daemon snapshot."""
+    if bool(snapshot.get("dry_run", True)):
+        return "DRY-RUN (Simulasi Aman)"
+    if bool(snapshot.get("enable_os_shutdown", False)):
+        return "LIVE (Full Shutdown Aktif)"
+    return "LIVE (Save & End-Task | Shutdown OFF)"
 
 
 def resolve_tray_state_key(snapshot: Dict[str, Any]) -> str:
@@ -146,11 +165,16 @@ class SystemTrayIndicator:
         on_stop_request: Callable[[], None],
         log_file_path: str,
         icon_dir: str,
+        history_file_path: Optional[str] = None,
+        on_os_shutdown: Optional[Callable[[str], None]] = None,
     ):
         self.get_snapshot_fn = get_snapshot_fn
         self.on_stop_request = on_stop_request
         self.log_file_path = log_file_path
         self.icon_dir = icon_dir
+        self.history_file_path = history_file_path or os.path.join(os.path.dirname(log_file_path), "bco_history.log")
+        self.on_os_shutdown = on_os_shutdown
+        self._os_shutdown_notified = False
 
         self._thread: Optional[threading.Thread] = None
         self._hwnd: Optional[int] = None
@@ -292,14 +316,14 @@ class SystemTrayIndicator:
             sensor_txt = f"ESP32 OK ({snap.get('sentry_ip', '-')}, {float(snap.get('v_sense', 0.0)):.2f}V)"
         else:
             sensor_txt = f"ESP32 Belum Terkoneksi ({snap.get('contingency_state', 'STANDBY')})"
-        mode_txt = "DRY-RUN (Simulasi Aman)" if snap.get("dry_run", True) else "LIVE (Aktif)"
+        mode_txt = format_mode_label(snap)
         msg = (
             f"Aktif: {active_id} | Mode: {mode_txt}\n"
             f"Sensor: {sensor_txt}\n"
             f"GW {gw_ip}: {gw_status}\n"
             f"Desktop: {desk_line}"
         )
-        self.notify(f"BCO Contingency [{state_key}]", msg, is_warning=(state_key in ("VERIFYING", "ALERT")))
+        self.notify(f"BCO v{BCO_VERSION} [{state_key}]", msg, is_warning=(state_key in ("VERIFYING", "ALERT")))
 
     def _show_context_menu(self) -> None:
         if not self._hwnd:
@@ -321,7 +345,7 @@ class SystemTrayIndicator:
         office_txt = ", ".join(office_list) if office_list else "Tidak ada"
         gw_ip = snap.get("gateway_ip", "192.168.1.1")
         gw_txt = "ONLINE" if snap.get("gateway_online", True) else "OFFLINE"
-        mode_txt = "DRY-RUN (Aman)" if snap.get("dry_run", True) else "LIVE (Auto-Rescue + Shutdown)"
+        mode_txt = format_mode_label(snap)
 
         if snap.get("sentry_connected"):
             sensor_txt = (
@@ -334,7 +358,7 @@ class SystemTrayIndicator:
         menu = win32gui.CreatePopupMenu()
         disabled = win32con.MF_STRING | win32con.MF_GRAYED
 
-        win32gui.AppendMenu(menu, disabled, 0, f"BCO Contingency v1.4  [{state_key} — {cstate}]")
+        win32gui.AppendMenu(menu, disabled, 0, f"BCO Contingency v{BCO_VERSION}  [{state_key} — {cstate}]")
         win32gui.AppendMenu(menu, win32con.MF_SEPARATOR, 0, "")
         win32gui.AppendMenu(menu, disabled, 0, f"Active Time : {active_id} (Sejak {started_at})")
         win32gui.AppendMenu(menu, disabled, 0, f"Desktop     : {desk_cond} | CPU {cpu:.0f}% | RAM {ram_u:.1f}/{ram_t:.0f} GB")
@@ -345,6 +369,8 @@ class SystemTrayIndicator:
         win32gui.AppendMenu(menu, win32con.MF_SEPARATOR, 0, "")
         win32gui.AppendMenu(menu, win32con.MF_STRING, CMD_SHOW_BALLOON, "Tampilkan Ringkasan Status (Notifikasi)")
         win32gui.AppendMenu(menu, win32con.MF_STRING, CMD_OPEN_LOG, "Buka Log Daemon (bco_daemon.log)")
+        win32gui.AppendMenu(menu, win32con.MF_STRING, CMD_OPEN_HISTORY, "Buka Riwayat BCO (bco_history.log)")
+        win32gui.AppendMenu(menu, win32con.MF_STRING, CMD_OPEN_LOG_FOLDER, r"Buka Folder Log (C:\Contingency_Backup\Logs)")
         win32gui.AppendMenu(menu, win32con.MF_SEPARATOR, 0, "")
         win32gui.AppendMenu(menu, win32con.MF_STRING, CMD_STOP_DAEMON, "Matikan BCO (STOP Daemon)")
 
@@ -364,6 +390,17 @@ class SystemTrayIndicator:
         )
         win32gui.PostMessage(self._hwnd, win32con.WM_NULL, 0, 0)
         win32gui.DestroyMenu(menu)
+
+    def _handle_os_shutdown_event(self, source: str) -> None:
+        """Invoke OS shutdown callback once without blocking Windows shutdown."""
+        if self._os_shutdown_notified:
+            return
+        self._os_shutdown_notified = True
+        if self.on_os_shutdown is not None:
+            try:
+                self.on_os_shutdown(source)
+            except Exception as e:
+                logger.error(f"OS shutdown callback failed ({source}): {e}")
 
     def _wnd_proc(self, hwnd, msg, wparam, lparam):
         if msg == self._taskbar_created_msg and self._taskbar_created_msg != 0:
@@ -392,14 +429,41 @@ class SystemTrayIndicator:
                         os.startfile(self.log_file_path)  # type: ignore[attr-defined]
                 except Exception as e:
                     logger.debug(f"Could not open log file: {e}")
+            elif cmd_id == CMD_OPEN_HISTORY:
+                try:
+                    if self.history_file_path and os.path.exists(self.history_file_path):
+                        os.startfile(self.history_file_path)  # type: ignore[attr-defined]
+                except Exception as e:
+                    logger.debug(f"Could not open history file: {e}")
+            elif cmd_id == CMD_OPEN_LOG_FOLDER:
+                try:
+                    log_dir = os.path.dirname(self.log_file_path)
+                    if log_dir and os.path.isdir(log_dir):
+                        os.startfile(log_dir)  # type: ignore[attr-defined]
+                except Exception as e:
+                    logger.debug(f"Could not open log folder: {e}")
             elif cmd_id == CMD_STOP_DAEMON:
                 logger.warning("User clicked 'Matikan BCO (STOP Daemon)' from System Tray menu.")
                 threading.Thread(target=self.on_stop_request, daemon=True).start()
             return 0
 
+        if msg == WM_QUERYENDSESSION:
+            self._handle_os_shutdown_event("WM_QUERYENDSESSION")
+            return 1
+
+        if msg == WM_ENDSESSION:
+            if wparam:
+                self._handle_os_shutdown_event("WM_ENDSESSION")
+                try:
+                    ctypes.windll.user32.KillTimer(hwnd, TIMER_REFRESH_ID)
+                except Exception:
+                    pass
+                self._remove_icon()
+            return 0
+
         if msg == win32con.WM_CLOSE:
             try:
-                win32gui.KillTimer(hwnd, TIMER_REFRESH_ID)
+                ctypes.windll.user32.KillTimer(hwnd, TIMER_REFRESH_ID)
             except Exception:
                 pass
             self._remove_icon()
@@ -437,7 +501,7 @@ class SystemTrayIndicator:
             )
             self._load_icons()
             self._add_or_update_icon(add=True)
-            win32gui.SetTimer(self._hwnd, TIMER_REFRESH_ID, TIMER_REFRESH_MS, None)
+            ctypes.windll.user32.SetTimer(self._hwnd, TIMER_REFRESH_ID, TIMER_REFRESH_MS, None)
             self._ready_event.set()
             logger.info("Windows System Tray indicator active.")
             win32gui.PumpMessages()

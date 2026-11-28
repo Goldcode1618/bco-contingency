@@ -30,7 +30,9 @@ class TestTUICockpit:
         gw = cfg.get("gateway_ip")
         assert isinstance(gw, str) and len(gw.split(".")) == 4
         assert cfg.get("startup_grace_seconds") == 15
-        assert cfg.get("dry_run") is True
+        assert isinstance(cfg.get("dry_run"), bool)
+        with patch("src.tui_cockpit.os.path.exists", return_value=False):
+            assert load_config().get("dry_run") is True
 
     def test_cockpit_state_event_management(self):
         st = CockpitState()

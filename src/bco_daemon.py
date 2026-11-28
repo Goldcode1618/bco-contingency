@@ -6,31 +6,40 @@ active pre-trigger disconnect verification, live Active Time & Desktop health te
 native Windows System Tray indicator, and 4-phase mitigation pipeline under strict dry_run safety.
 """
 
+import re
 import os
 import sys
 import time
+import datetime
 import json
 import struct
 import ctypes
+import ctypes.wintypes as wintypes
 import signal
 import socket
 import logging
 from logging.handlers import RotatingFileHandler
 import threading
 import subprocess
-from typing import Dict, Any, Optional, Tuple
+from typing import Dict, Any, List, Optional, Tuple
 
 # Ensure local src is in Python path
 CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
 if CURRENT_DIR not in sys.path:
     sys.path.insert(0, CURRENT_DIR)
 
-from audit_logger import AuditLogger
+from audit_logger import AuditLogger, append_history_event
 from office_rescue import execute_office_rescue
-from process_manager import mitigate_processes
+from process_manager import mitigate_processes, capture_important_apps_snapshot
 from gui_countdown import run_countdown_modal
 from system_monitor import SystemHealthMonitor
 from tray_indicator import SystemTrayIndicator
+
+try:
+    from version import BCO_VERSION, BCO_DISPLAY_NAME
+except ImportError:
+    BCO_VERSION = "1.0.0"
+    BCO_DISPLAY_NAME = f"BCO v{BCO_VERSION} (AM5 Sovereign)"
 
 logger = logging.getLogger("BCO.Daemon")
 if sys.stderr is not None and not logging.getLogger().handlers:
@@ -213,8 +222,160 @@ def probe_host_reachable(ip: str, check_tcp: bool = True, timeout_ms: int = 200)
         return False
 
 
+_VIRTUAL_ADAPTER_TOKENS = (
+    "vethernet",
+    "hyper-v",
+    "vmware",
+    "wsl",
+    "cloudflare",
+    "warp",
+    "wireguard",
+    "tailscale",
+    "zerotier",
+    "loopback",
+    "bluetooth",
+    "wi-fi direct",
+)
+SOFTAP_BEACON_SSID = "BCO_MAINS_OK_NO_ROUTER"
+VALID_PRESENCE_PROMPT_MODES = ("interactive_corner_prompt", "headless_auto")
+VALID_POPUP_POSITIONS = ("bottom_right", "center")
+VALID_BROWSER_CLOSE_MODES = ("terminate", "wm_close")
+
+
+def get_current_desktop_name() -> str:
+    """
+    Returns the active Win32 Desktop object name for the current thread (e.g., 'Default' or 'exebox-...').
+    Returns '' on non-Windows platforms or if unavailable.
+    """
+    if sys.platform != "win32":
+        return ""
+    try:
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        hdesk = user32.GetThreadDesktop(kernel32.GetCurrentThreadId())
+        if not hdesk:
+            return ""
+        buf = ctypes.create_unicode_buffer(256)
+        needed = ctypes.c_uint32()
+        # UOI_NAME = 2
+        if user32.GetUserObjectInformationW(hdesk, 2, buf, ctypes.sizeof(buf), ctypes.byref(needed)):
+            return str(buf.value or "")
+    except Exception:
+        pass
+    return ""
+
+
+def get_active_physical_ipv4(fallback: str = "127.0.0.1") -> str:
+    """Detects the active physical Wi-Fi/LAN IPv4 address while ignoring virtual/VPN adapters."""
+    if os.name == "nt":
+        try:
+            out = subprocess.check_output(
+                ["netsh", "interface", "ipv4", "show", "addresses"],
+                text=True,
+                errors="replace",
+                timeout=2,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            current_is_virtual = False
+            current_is_loopback = False
+            candidates: List[Tuple[int, str]] = []
+            for line in out.splitlines():
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                lower = stripped.lower()
+                if lower.startswith("configuration for interface"):
+                    current_is_virtual = any(tok in lower for tok in _VIRTUAL_ADAPTER_TOKENS)
+                    current_is_loopback = "loopback" in lower
+                    iface_prio = 0 if ("wi-fi" in lower or "ethernet" in lower) else 1
+                elif not current_is_virtual and not current_is_loopback and "ip address:" in lower:
+                    ip = stripped.split(":", 1)[1].strip()
+                    if _is_valid_ipv4(ip) and not ip.startswith("127.") and not ip.startswith("169.254."):
+                        candidates.append((iface_prio, ip))
+            if candidates:
+                candidates.sort(key=lambda item: item[0])
+                return candidates[0][1]
+        except Exception:
+            pass
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.settimeout(0.3)
+        s.connect(("192.168.1.1", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        if _is_valid_ipv4(ip):
+            return ip
+    except Exception:
+        pass
+    return fallback
+
+
+def verify_host_authorization(
+    allowed_hostnames: Optional[List[str]] = None,
+    require_install_marker: bool = False,
+    marker_path: str = r"C:\Antigravity\BCO-CONTINGENCY\config\installed_host.json",
+) -> Tuple[bool, str]:
+    """
+    Verifies this machine is authorized to run BCO (e.g. AM5 GOLDENRATIO1618 or an explicitly
+    installed desktop registered in installed_host.json).
+    """
+    current_host = socket.gethostname().strip().upper()
+    allowed_norm = {str(h).strip().upper() for h in (allowed_hostnames or []) if str(h).strip()}
+    if allowed_norm and current_host not in allowed_norm:
+        return False, f"UNAUTHORIZED_HOST:{current_host} not in allowed_hostnames={sorted(allowed_norm)}"
+
+    if require_install_marker:
+        if not os.path.exists(marker_path):
+            return False, f"UNAUTHORIZED_HOST:Missing install marker {marker_path}"
+        try:
+            with open(marker_path, "r", encoding="utf-8-sig") as f:
+                marker = json.load(f)
+            marker_hosts = set()
+            if marker.get("installed_hostname"):
+                marker_hosts.add(str(marker["installed_hostname"]).strip().upper())
+            for item in (marker.get("authorized_hosts") or []):
+                if str(item).strip():
+                    marker_hosts.add(str(item).strip().upper())
+            if current_host not in marker_hosts:
+                return False, f"UNAUTHORIZED_HOST:{current_host} not registered in {marker_path}"
+        except Exception as exc:
+            return False, f"UNAUTHORIZED_HOST:Invalid install marker ({exc})"
+
+    return True, f"AUTHORIZED_HOST:{current_host}"
+
+
+def _get_virtual_interface_ips() -> set:
+    """Returns IPv4 addresses bound to known virtual/VPN adapters so gateway discovery skips them."""
+    if os.name != "nt":
+        return set()
+    virtual_ips = set()
+    try:
+        out = subprocess.check_output(
+            ["netsh", "interface", "ipv4", "show", "addresses"],
+            text=True,
+            errors="replace",
+            timeout=2,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        current_is_virtual = False
+        for line in out.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            lower = stripped.lower()
+            if lower.startswith("configuration for interface"):
+                current_is_virtual = any(tok in lower for tok in _VIRTUAL_ADAPTER_TOKENS)
+            elif current_is_virtual and "ip address:" in lower:
+                candidate = stripped.split(":", 1)[1].strip()
+                if _is_valid_ipv4(candidate):
+                    virtual_ips.add(candidate)
+    except Exception:
+        pass
+    return virtual_ips
+
+
 def discover_default_gateway(fallback: str = "192.168.1.1") -> str:
-    """Discovers the active default gateway IP using Windows routing table without creating a console window."""
+    """Discovers the active physical LAN/Wi-Fi default gateway IP without creating a console window."""
     try:
         out = subprocess.check_output(
             ["route", "print", "0.0.0.0"],
@@ -243,8 +404,13 @@ def discover_default_gateway(fallback: str = "192.168.1.1") -> str:
                         metric = int(parts[4])
                     except ValueError:
                         metric = 999999
-                    candidates.append((metric, gw))
+                    candidates.append((metric, gw, iface))
         if candidates:
+            if len(candidates) > 1:
+                virtual_ips = _get_virtual_interface_ips()
+                physical = [c for c in candidates if c[2] not in virtual_ips]
+                if physical:
+                    candidates = physical
             candidates.sort(key=lambda item: item[0])
             return candidates[0][1]
         for line in out.splitlines():
@@ -254,6 +420,213 @@ def discover_default_gateway(fallback: str = "192.168.1.1") -> str:
     except Exception:
         pass
     return fallback
+
+
+LOCAL_CONFIG_FILENAME = "orchestrator_config.local.json"
+
+
+def apply_local_config_overlay(config: Dict[str, Any], config_path: str) -> List[str]:
+    """Merge host-local, gitignored overrides (config/orchestrator_config.local.json) on top of config in place.
+    Returns the list of overridden keys (an empty list if the file is missing or invalid)."""
+    local_path = os.path.join(os.path.dirname(os.path.abspath(config_path)), LOCAL_CONFIG_FILENAME)
+    if not os.path.exists(local_path):
+        return []
+    try:
+        with open(local_path, "r", encoding="utf-8-sig") as f:
+            local = json.load(f)
+        if not isinstance(local, dict):
+            raise ValueError("local override must be a JSON object")
+        local = {k: v for k, v in local.items() if not str(k).startswith("_")}
+        config.update(local)
+        logger.info(f"Applied local config override from {local_path} (keys: {sorted(local.keys())})")
+        return sorted(local.keys())
+    except Exception as exc:
+        logger.warning(f"Ignoring invalid local config override {local_path}: {exc}")
+        return []
+
+
+class _WLAN_GUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", ctypes.c_uint32),
+        ("Data2", ctypes.c_uint16),
+        ("Data3", ctypes.c_uint16),
+        ("Data4", ctypes.c_uint8 * 8),
+    ]
+
+
+class _WLAN_INTERFACE_INFO(ctypes.Structure):
+    _fields_ = [
+        ("InterfaceGuid", _WLAN_GUID),
+        ("strInterfaceDescription", ctypes.c_wchar * 256),
+        ("isState", wintypes.DWORD),
+    ]
+
+
+class _DOT11_SSID(ctypes.Structure):
+    _fields_ = [
+        ("uSSIDLength", ctypes.c_uint32),
+        ("ucSSID", ctypes.c_ubyte * 32),
+    ]
+
+
+class _WLAN_AVAILABLE_NETWORK(ctypes.Structure):
+    _fields_ = [
+        ("strProfileName", ctypes.c_wchar * 256),
+        ("dot11Ssid", _DOT11_SSID),
+        ("dot11BssType", ctypes.c_uint32),
+        ("uNumberOfBssids", ctypes.c_uint32),
+        ("bNetworkConnectable", wintypes.BOOL),
+        ("wlanNotConnectableReason", ctypes.c_uint32),
+        ("uNumberOfPhyTypes", ctypes.c_uint32),
+        ("dot11PhyTypes", ctypes.c_uint32 * 8),
+        ("bMorePhyTypes", wintypes.BOOL),
+        ("wlanSignalQuality", ctypes.c_uint32),
+        ("bSecurityEnabled", wintypes.BOOL),
+        ("dot11DefaultAuthAlgorithm", ctypes.c_uint32),
+        ("dot11DefaultCipherAlgorithm", ctypes.c_uint32),
+        ("dwFlags", wintypes.DWORD),
+        ("dwReserved", wintypes.DWORD),
+    ]
+
+
+def _scan_wifi_ssids_netsh(interface_name: str = "Wi-Fi", timeout_sec: float = 3.0) -> Tuple[List[str], Optional[str]]:
+    """Fallback SSID scanner using `netsh wlan show networks` with CREATE_NO_WINDOW."""
+    if os.name != "nt":
+        return [], "UNSUPPORTED_OS"
+    try:
+        res = subprocess.run(
+            ["netsh", "wlan", "show", "networks", f"interface={interface_name}"],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=timeout_sec,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        combined = f"{res.stdout}\n{res.stderr}"
+        lower = combined.lower()
+        if (
+            res.returncode != 0
+            or "error 5" in lower
+            or "access is denied" in lower
+            or "location permission" in lower
+            or "requires elevation" in lower
+        ):
+            logger.warning(
+                "WLAN_SCAN_ACCESS_DENIED: netsh wlan scan blocked (Error 5 / Windows Location permission required)."
+            )
+            return [], "WLAN_SCAN_ACCESS_DENIED"
+        ssids: List[str] = []
+        for match in re.finditer(r"^\s*SSID\s+\d+\s*:\s*(.+)$", res.stdout, re.MULTILINE):
+            ssid = match.group(1).strip()
+            if ssid and ssid not in ssids:
+                ssids.append(ssid)
+        return ssids, None
+    except Exception as exc:
+        logger.debug(f"netsh wlan scan fallback error: {exc}")
+        return [], f"NETSH_SCAN_ERROR:{exc}"
+
+
+def scan_wifi_ssids(
+    interface_name: str = "Wi-Fi",
+    adapter_hint: str = "RZ616",
+    scan_wait_sec: float = 2.2,
+) -> Tuple[List[str], Optional[str]]:
+    """
+    Performs an active Wi-Fi radio scan via native Win32 wlanapi.dll (WlanOpenHandle -> WlanScan ->
+    wait 2.0-2.5s -> WlanGetAvailableNetworkList) to avoid stale Windows cache, falling back to
+    headless `netsh wlan show networks` if needed. Logs WLAN_SCAN_ACCESS_DENIED explicitly on Error 5.
+    """
+    if os.name != "nt":
+        return [], "UNSUPPORTED_OS"
+
+    access_denied = False
+    try:
+        wlanapi = ctypes.WinDLL("wlanapi")
+        wlanapi.WlanOpenHandle.argtypes = [wintypes.DWORD, ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.HANDLE)]
+        wlanapi.WlanOpenHandle.restype = wintypes.DWORD
+        wlanapi.WlanCloseHandle.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+        wlanapi.WlanCloseHandle.restype = wintypes.DWORD
+        wlanapi.WlanFreeMemory.argtypes = [ctypes.c_void_p]
+        wlanapi.WlanEnumInterfaces.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+        wlanapi.WlanEnumInterfaces.restype = wintypes.DWORD
+        wlanapi.WlanScan.argtypes = [wintypes.HANDLE, ctypes.POINTER(_WLAN_GUID), ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+        wlanapi.WlanScan.restype = wintypes.DWORD
+        wlanapi.WlanGetAvailableNetworkList.argtypes = [wintypes.HANDLE, ctypes.POINTER(_WLAN_GUID), wintypes.DWORD, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+        wlanapi.WlanGetAvailableNetworkList.restype = wintypes.DWORD
+
+        neg_ver = wintypes.DWORD()
+        client_handle = wintypes.HANDLE()
+        if wlanapi.WlanOpenHandle(2, None, ctypes.byref(neg_ver), ctypes.byref(client_handle)) == 0:
+            iface_list_ptr = ctypes.c_void_p()
+            try:
+                if wlanapi.WlanEnumInterfaces(client_handle, None, ctypes.byref(iface_list_ptr)) == 0 and iface_list_ptr.value:
+                    try:
+                        iface_count = ctypes.c_uint32.from_address(iface_list_ptr.value).value
+                        selected_guid = None
+                        base_addr = iface_list_ptr.value + 8
+                        elem_size = ctypes.sizeof(_WLAN_INTERFACE_INFO)
+                        for idx in range(iface_count):
+                            info = _WLAN_INTERFACE_INFO.from_address(base_addr + idx * elem_size)
+                            desc = info.strInterfaceDescription or ""
+                            if idx == 0:
+                                selected_guid = info.InterfaceGuid
+                            if adapter_hint.lower() in desc.lower() or interface_name.lower() in desc.lower():
+                                selected_guid = info.InterfaceGuid
+                                break
+
+                        if selected_guid is not None:
+                            scan_rc = wlanapi.WlanScan(client_handle, ctypes.byref(selected_guid), None, None, None)
+                            if scan_rc == 5:
+                                access_denied = True
+                                logger.warning(
+                                    "WLAN_SCAN_ACCESS_DENIED: WlanScan returned Error 5 (Windows Location permission required)."
+                                )
+                            else:
+                                if scan_rc == 0 and scan_wait_sec > 0:
+                                    time.sleep(max(0.0, min(3.0, scan_wait_sec)))
+                                net_list_ptr = ctypes.c_void_p()
+                                list_rc = wlanapi.WlanGetAvailableNetworkList(
+                                    client_handle,
+                                    ctypes.byref(selected_guid),
+                                    0,
+                                    None,
+                                    ctypes.byref(net_list_ptr),
+                                )
+                                if list_rc == 5:
+                                    access_denied = True
+                                    logger.warning(
+                                        "WLAN_SCAN_ACCESS_DENIED: WlanGetAvailableNetworkList returned Error 5."
+                                    )
+                                elif list_rc == 0 and net_list_ptr.value:
+                                    try:
+                                        net_count = ctypes.c_uint32.from_address(net_list_ptr.value).value
+                                        net_base = net_list_ptr.value + 8
+                                        net_size = ctypes.sizeof(_WLAN_AVAILABLE_NETWORK)
+                                        ssids: List[str] = []
+                                        for i in range(net_count):
+                                            entry = _WLAN_AVAILABLE_NETWORK.from_address(net_base + i * net_size)
+                                            ssid_len = min(int(entry.dot11Ssid.uSSIDLength), 32)
+                                            if ssid_len > 0:
+                                                raw_bytes = bytes(entry.dot11Ssid.ucSSID[:ssid_len])
+                                                ssid_name = raw_bytes.decode("utf-8", errors="replace").strip("\x00").strip()
+                                                if ssid_name and ssid_name not in ssids:
+                                                    ssids.append(ssid_name)
+                                        return ssids, None
+                                    finally:
+                                        wlanapi.WlanFreeMemory(net_list_ptr)
+                    finally:
+                        wlanapi.WlanFreeMemory(iface_list_ptr)
+            finally:
+                wlanapi.WlanCloseHandle(client_handle, None)
+    except Exception as exc:
+        logger.debug(f"Native wlanapi.dll scan failed ({exc}); falling back to netsh.")
+
+    ssids, fallback_err = _scan_wifi_ssids_netsh(interface_name=interface_name)
+    if fallback_err is None:
+        return ssids, None
+    if access_denied:
+        return [], "WLAN_SCAN_ACCESS_DENIED"
+    return ssids, fallback_err
 
 
 def parse_udp_payload(raw_data: bytes) -> Optional[Any]:
@@ -293,9 +666,26 @@ def evaluate_decision_tree(elapsed_heartbeat: float, gateway_online: bool, heart
 class MasterDaemon:
     def __init__(self, config_path: str = r"C:\Antigravity\BCO-CONTINGENCY\config\orchestrator_config.json"):
         self.config_path = config_path
+        self.config_local_override_keys: List[str] = []
         self.config = self._load_config()
 
         self.dry_run = bool(self.config.get("dry_run", True))
+        self.enable_os_shutdown = bool(self.config.get("enable_os_shutdown", False))
+        raw_allowed = self.config.get("allowed_hostnames", [])
+        self.allowed_hostnames: List[str] = [str(h).strip().upper() for h in raw_allowed if str(h).strip()] if isinstance(raw_allowed, list) else []
+        self.require_install_marker = bool(self.config.get("require_install_marker", False))
+        self.auto_scan_on_startup = bool(self.config.get("auto_scan_on_startup", True))
+        self.browser_grace_sec = max(0.0, float(self.config.get("browser_grace_period_seconds", 4.0)))
+        raw_browser_mode = str(self.config.get("browser_close_mode", "terminate")).strip().lower()
+        if raw_browser_mode not in VALID_BROWSER_CLOSE_MODES:
+            logger.warning(
+                f"Invalid browser_close_mode '{raw_browser_mode}' in config; falling back to 'terminate'."
+            )
+            raw_browser_mode = "terminate"
+        self.browser_close_mode = raw_browser_mode
+        self.render_grace_sec = max(0.0, float(self.config.get("render_grace_period_seconds", 4.5)))
+        self.install_marker_path = os.path.join(os.path.dirname(os.path.abspath(self.config_path)), "installed_host.json")
+        self.local_ip = get_active_physical_ipv4()
         self.udp_port = int(self.config.get("udp_port", 50505))
         raw_gw = str(self.config.get("gateway_ip", "auto")).strip()
         self.gateway_ip = discover_default_gateway() if raw_gw.lower() in ("", "auto") else raw_gw
@@ -303,11 +693,42 @@ class MasterDaemon:
         self.startup_grace_sec = float(self.config.get("startup_grace_seconds", 15.0))
         self.require_heartbeat_to_arm = bool(self.config.get("require_heartbeat_to_arm", True))
         self.abort_cooldown_sec = float(self.config.get("abort_cooldown_seconds", 300.0))
-        self.countdown_seconds = int(self.config.get("countdown_seconds", 10))
+        self.countdown_seconds = int(self.config.get("countdown_seconds", 15))
+        raw_prompt_mode = str(self.config.get("presence_prompt_mode", "interactive_corner_prompt")).strip().lower()
+        if raw_prompt_mode not in VALID_PRESENCE_PROMPT_MODES:
+            logger.warning(
+                f"Invalid presence_prompt_mode '{raw_prompt_mode}' in config; falling back to 'interactive_corner_prompt'."
+            )
+            raw_prompt_mode = "interactive_corner_prompt"
+        self.presence_prompt_mode = raw_prompt_mode
+
+        raw_popup_pos = str(self.config.get("popup_position", "bottom_right")).strip().lower()
+        if raw_popup_pos not in VALID_POPUP_POSITIONS:
+            logger.warning(
+                f"Invalid popup_position '{raw_popup_pos}' in config; falling back to 'bottom_right'."
+            )
+            raw_popup_pos = "bottom_right"
+        self.popup_position = raw_popup_pos
+
         self.disconnect_verify_sec = float(self.config.get("disconnect_verify_seconds", 3.0))
         self.fast_path_verify_sec = float(self.config.get("fast_path_verify_seconds", 0.4))
+        self.post_mitigation_flush_sec = max(0.0, float(self.config.get("post_mitigation_flush_seconds", 2.0)))
         self.allow_path_c_trigger = bool(self.config.get("allow_path_c_trigger", True))
         self.auto_cancel_countdown_on_recovery = bool(self.config.get("auto_cancel_countdown_on_recovery", True))
+        self.redact_browser_window_titles = bool(self.config.get("redact_browser_window_titles", True))
+        self.history_log_max_bytes = max(
+            0, int(self.config.get("history_log_max_bytes", 5 * 1024 * 1024))
+        )
+        self.auto_rearm_on_non_shutdown = bool(self.config.get("auto_rearm_on_non_shutdown", False))
+        self.auto_reset_cooldown_on_stable_heartbeat = bool(
+            self.config.get("auto_reset_cooldown_on_stable_heartbeat", True)
+        )
+        self.stable_recovery_heartbeats_required = max(
+            1, int(self.config.get("stable_recovery_heartbeats_required", 6))
+        )
+        self.countdown_recovery_heartbeats_required = max(
+            1, int(self.config.get("countdown_recovery_heartbeats_required", 3))
+        )
         self.enable_tray_icon = bool(self.config.get("enable_tray_icon", True))
         self.backup_dir = str(self.config.get("backup_dir", r"C:\Contingency_Backup"))
 
@@ -325,11 +746,21 @@ class MasterDaemon:
         self.pipeline_lock = threading.Lock()
         self._state_write_lock = threading.Lock()
         self._pending_fast_path_reason: Optional[str] = None
+        self._awaiting_rearm: bool = False
+        self._healthy_recovery_streak: int = 0
+        self._in_countdown: bool = False
+        self._countdown_recovery_streak: int = 0
         self._wakeup_event = threading.Event()
         self.log_dir = os.path.join(self.backup_dir, "Logs")
         self.live_state_path = os.path.join(self.log_dir, "bco_live_state.json")
         self.stop_flag_path = os.path.join(self.log_dir, "bco_stop.flag")
         self.pid_file_path = os.path.join(self.log_dir, "bco_daemon.pid")
+        self.recovery_state_path = os.path.join(self.log_dir, "bco_last_session_recovery.json")
+        self.history_log_path = os.path.join(self.log_dir, "bco_history.log")
+        self.history_jsonl_path = os.path.join(self.log_dir, "bco_history.jsonl")
+        self.launch_mode = "AUTO_RUN_STARTUP" if ("--autorun" in sys.argv) else "MANUAL_START"
+        self._manual_os_shutdown_recorded = False
+        self.last_auto_scan_summary: Dict[str, Any] = {}
         self.last_telemetry: Dict[str, Any] = {}
 
         self.log_file_path = configure_file_logging(self.log_dir)
@@ -338,34 +769,101 @@ class MasterDaemon:
         self._tray: Optional[SystemTrayIndicator] = None
         self.auditor = AuditLogger(
             log_dir=self.log_dir,
-            dry_run=self.dry_run
+            dry_run=self.dry_run,
+            max_log_bytes=self.history_log_max_bytes,
         )
+
+    def _record_history(
+        self,
+        event_type: str,
+        summary: str,
+        details: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Best-effort append to unified persistent machine lifecycle/trigger ledger."""
+        try:
+            append_history_event(
+                log_dir=self.log_dir,
+                event_type=event_type,
+                summary=summary,
+                details=details,
+                host_name=socket.gethostname().strip().upper(),
+                max_bytes=self.history_log_max_bytes,
+            )
+        except Exception as exc:
+            logger.debug(f"Could not write history event ({event_type}): {exc}")
+
+    def _handle_manual_os_shutdown(self, source: str = "WM_QUERYENDSESSION") -> None:
+        """Record manual Windows shutdown/restart/logoff and release daemon cleanly."""
+        if self.contingency_state == "SHUTDOWN_EXECUTING":
+            logger.info(
+                f"Ignoring OS shutdown signal ({source}) because BCO itself is executing contingency shutdown."
+            )
+            self.running = False
+            self._wakeup_event.set()
+            return
+        if not self._manual_os_shutdown_recorded:
+            self._manual_os_shutdown_recorded = True
+            health = self.system_monitor.sample()
+            logger.warning(
+                f"MANUAL OS SHUTDOWN DETECTED via {source}! Recording lifecycle event and halting daemon cleanly."
+            )
+            self._record_history(
+                "MANUAL_OS_SHUTDOWN_DETECTED",
+                f"Windows manual shutdown/logoff detected via {source}",
+                {
+                    "source": source,
+                    "active_time_hms": health.get("active_time_hms", "00:00:00"),
+                    "contingency_state": self.contingency_state,
+                    "sentry_connected": self.first_heartbeat_received,
+                },
+            )
+        self.contingency_state = "MANUAL_OS_SHUTDOWN"
+        self.running = False
+        self._wakeup_event.set()
+        self._write_live_state()
 
     def _load_config(self) -> Dict[str, Any]:
         default_config = {
             "dry_run": True,
+            "enable_os_shutdown": False,
+            "allowed_hostnames": [],
+            "require_install_marker": False,
+            "auto_scan_on_startup": True,
+            "auto_rearm_on_non_shutdown": False,
+            "auto_reset_cooldown_on_stable_heartbeat": True,
+            "stable_recovery_heartbeats_required": 6,
+            "countdown_recovery_heartbeats_required": 3,
+            "browser_close_mode": "terminate",
+            "browser_grace_period_seconds": 4.0,
+            "render_grace_period_seconds": 4.5,
             "udp_port": 50505,
             "gateway_ip": "auto",
             "heartbeat_timeout_ms": 750,
             "startup_grace_seconds": 15,
             "require_heartbeat_to_arm": True,
             "abort_cooldown_seconds": 300,
-            "countdown_seconds": 10,
+            "countdown_seconds": 15,
+            "presence_prompt_mode": "interactive_corner_prompt",
+            "popup_position": "bottom_right",
             "disconnect_verify_seconds": 3.0,
             "fast_path_verify_seconds": 0.4,
+            "post_mitigation_flush_seconds": 2.0,
             "allow_path_c_trigger": True,
             "auto_cancel_countdown_on_recovery": True,
+            "redact_browser_window_titles": True,
+            "history_log_max_bytes": 5 * 1024 * 1024,
             "enable_tray_icon": True,
             "backup_dir": r"C:\Contingency_Backup",
         }
         if os.path.exists(self.config_path):
             try:
-                with open(self.config_path, "r", encoding="utf-8") as f:
+                with open(self.config_path, "r", encoding="utf-8-sig") as f:
                     loaded = json.load(f)
                     default_config.update(loaded)
                 logger.info(f"Loaded orchestrator configuration from: {self.config_path}")
             except Exception as e:
                 logger.error(f"Failed to load config: {e}. Using defaults.")
+        self.config_local_override_keys = apply_local_config_overlay(default_config, self.config_path)
         return default_config
 
     def build_live_snapshot(self, sentry_ip: str = "", payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -376,6 +874,8 @@ class MasterDaemon:
         hb_age = round(max(0.0, time.perf_counter() - self.last_heartbeat_time), 3) if self.first_heartbeat_received else -1.0
         health = self.system_monitor.sample()
         return {
+            "bco_version": BCO_VERSION,
+            "config_local_override_active": bool(self.config_local_override_keys),
             "timestamp_epoch": time.time(),
             "daemon_pid": os.getpid(),
             "udp_port": self.udp_port,
@@ -393,12 +893,110 @@ class MasterDaemon:
             "contingency_state": self.contingency_state,
             "trigger_reason": self.trigger_reason,
             "dry_run": self.dry_run,
+            "enable_os_shutdown": self.enable_os_shutdown,
+            "browser_close_mode": self.browser_close_mode,
+            "countdown_seconds": self.countdown_seconds,
+            "countdown_recovery_heartbeats_required": self.countdown_recovery_heartbeats_required,
             "active_time_sec": health["active_time_sec"],
             "active_time_hms": health["active_time_hms"],
             "desktop_condition": health["desktop_condition"],
             "system_health": health,
             "last_verification": self.last_verification_summary,
+            "host_name": socket.gethostname().strip().upper(),
+            "local_ip": self.local_ip,
+            "auto_scan": self.last_auto_scan_summary,
         }
+
+    def run_startup_auto_scan(self) -> Dict[str, Any]:
+        """
+        Startup Auto-Detect & Auto-Scan:
+        1. Refreshes active physical IPv4 and physical gateway (excluding virtual adapters).
+        2. Probes last known ESP32 Sentry IP (from bco_live_state.json) immediately on boot.
+        3. Audits bco_last_session_recovery.json for unacknowledged blackout recovery info.
+        """
+        self.local_ip = get_active_physical_ipv4()
+        raw_gw = str(self.config.get("gateway_ip", "auto")).strip()
+        if raw_gw.lower() in ("", "auto"):
+            self.gateway_ip = discover_default_gateway()
+        self.gateway_online = self._probe_gateway_active()
+
+        last_known_sentry_ip = ""
+        if os.path.exists(self.live_state_path):
+            try:
+                with open(self.live_state_path, "r", encoding="utf-8-sig") as f:
+                    prev_state = json.load(f)
+                cand_ip = str(prev_state.get("sentry_ip", "")).strip()
+                if _is_valid_ipv4(cand_ip) and not cand_ip.startswith("127."):
+                    last_known_sentry_ip = cand_ip
+            except Exception:
+                pass
+
+        sentry_icmp_online = self._probe_host_icmp(last_known_sentry_ip) if last_known_sentry_ip else False
+        apps_snap = capture_important_apps_snapshot(redact_browser_titles=self.redact_browser_window_titles)
+
+        recovery_found = False
+        recovery_summary: Dict[str, Any] = {}
+        if os.path.exists(self.recovery_state_path):
+            try:
+                with open(self.recovery_state_path, "r", encoding="utf-8-sig") as f:
+                    rec = json.load(f)
+                if not rec.get("acknowledged", True):
+                    recovery_found = True
+                    saved_docs = rec.get("saved_documents") or []
+                    pre_apps = (rec.get("pre_mitigation_snapshot") or {}).get("apps") or []
+                    active_names = [a.get("name") for a in pre_apps if a.get("name")]
+                    logger.warning(
+                        f"[POST-BOOT RECOVERY] Previous contingency session '{rec.get('session_id')}' "
+                        f"at {rec.get('timestamp_wib')} detected! SavedDocs={len(saved_docs)} {saved_docs[:5]} | "
+                        f"Pre-Shutdown Important Apps={active_names[:8]}"
+                    )
+                    if self._tray:
+                        self._tray.notify(
+                            "BCO: Pemulihan Pasca-Blackout",
+                            f"Sesi {rec.get('timestamp_wib')}: {len(saved_docs)} dokumen tersimpan; {len(active_names)} aplikasi penting tercatat.",
+                            is_warning=False,
+                        )
+                    rec["acknowledged"] = True
+                    rec["acknowledged_at_wib"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S WIB")
+                    tmp_rec = self.recovery_state_path + ".tmp"
+                    with open(tmp_rec, "w", encoding="utf-8") as wf:
+                        json.dump(rec, wf, indent=2, ensure_ascii=False)
+                    os.replace(tmp_rec, self.recovery_state_path)
+                    recovery_summary = {
+                        "session_id": rec.get("session_id"),
+                        "timestamp_wib": rec.get("timestamp_wib"),
+                        "saved_documents": saved_docs,
+                        "pre_important_apps": active_names,
+                    }
+                    self._record_history(
+                        "POST_BOOT_RECOVERY_REPORT",
+                        f"Recovered prior BCO session '{rec.get('session_id')}' ({len(saved_docs)} docs, {len(active_names)} apps)",
+                        recovery_summary,
+                    )
+            except Exception as exc:
+                logger.debug(f"Could not process recovery state file: {exc}")
+
+        scan_summary = {
+            "scanned_at_wib": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S WIB"),
+            "host_name": socket.gethostname().strip().upper(),
+            "local_ip": self.local_ip,
+            "gateway_ip": self.gateway_ip,
+            "gateway_online": self.gateway_online,
+            "last_known_sentry_ip": last_known_sentry_ip,
+            "sentry_icmp_reachable": sentry_icmp_online,
+            "monitored_apps_count": apps_snap.get("total_monitored_apps", 0),
+            "active_render_workloads": apps_snap.get("active_render_workloads", []),
+            "post_boot_recovery_detected": recovery_found,
+            "post_boot_recovery": recovery_summary,
+        }
+        self.last_auto_scan_summary = scan_summary
+        logger.info(
+            f"[AUTO-SCAN] Host={scan_summary['host_name']} ({self.local_ip}) | GW={self.gateway_ip} "
+            f"({'UP' if self.gateway_online else 'DOWN'}) | LastSentry={last_known_sentry_ip or 'N/A'} "
+            f"(ICMP={'UP' if sentry_icmp_online else 'N/A'}) | ImportantApps={scan_summary['monitored_apps_count']} "
+            f"| Renders={scan_summary['active_render_workloads']}"
+        )
+        return scan_summary
 
     def _write_live_state(self, sentry_ip: str = "", payload: Optional[Dict[str, Any]] = None):
         """Atomically persists latest telemetry + Active Time + System Health snapshot for IPC."""
@@ -428,10 +1026,14 @@ class MasterDaemon:
                     payload = parse_udp_payload(data)
 
                     if payload is not None and isinstance(payload, dict):
+                        if str(payload.get("cmd", "")).upper() == "BCO_ACK":
+                            continue
                         status_str = str(payload.get("status", "")).upper()
                         grid_state = payload.get("grid_state")
 
                         if status_str == "MAINS_FAIL" or grid_state == 0:
+                            self._healthy_recovery_streak = 0
+                            self._countdown_recovery_streak = 0
                             self._write_live_state(
                                 sentry_ip=addr[0],
                                 payload={**payload, "sentry_ip": addr[0], "grid_state": 0, "status": "MAINS_FAIL"},
@@ -439,24 +1041,103 @@ class MasterDaemon:
                             now = time.perf_counter()
                             with self.pipeline_lock:
                                 in_cooldown = now < self.abort_cooldown_until
+                                awaiting_rearm = self._awaiting_rearm
                                 already_active = self.contingency_triggered or (self._pending_fast_path_reason is not None)
-                                should_queue = (not in_cooldown) and (not already_active)
+                                should_queue = (not in_cooldown) and (not already_active) and (not awaiting_rearm)
                                 if should_queue:
                                     self._pending_fast_path_reason = "FAST_PATH_MAINS_FAIL_PACKET"
                             if should_queue:
                                 logger.critical(f"PATH A CANDIDATE: Fast-Path MAINS_FAIL packet from {addr}: {payload}")
                                 self._wakeup_event.set()
+                            elif awaiting_rearm:
+                                logger.debug(f"Suppressed trailing MAINS_FAIL packet from {addr} while awaiting ESP32 re-arm.")
                             elif in_cooldown:
                                 logger.debug(f"Suppressed Path A MAINS_FAIL packet from {addr} during abort cooldown.")
                         else:
                             # Routine healthy heartbeat datagram received
+                            now_hb = time.perf_counter()
+                            in_abort_cooldown = (
+                                self.auto_reset_cooldown_on_stable_heartbeat
+                                and now_hb < self.abort_cooldown_until
+                            )
+
+                            if self._awaiting_rearm or in_abort_cooldown:
+                                self._healthy_recovery_streak += 1
+                                is_rearm = self._awaiting_rearm
+                                if self._healthy_recovery_streak < self.stable_recovery_heartbeats_required:
+                                    self.last_heartbeat_time = now_hb
+                                    phase_label = "REARMING" if is_rearm else "COOLDOWN_RECOVERY"
+                                    self.contingency_state = (
+                                        f"WAITING_FOR_SENTRY ({phase_label} {self._healthy_recovery_streak}/"
+                                        f"{self.stable_recovery_heartbeats_required})"
+                                    )
+                                    self._write_live_state(
+                                        sentry_ip=addr[0],
+                                        payload={**payload, "sentry_ip": addr[0], "status": "HEALTHY"},
+                                    )
+                                    continue
+
+                                with self.pipeline_lock:
+                                    self._awaiting_rearm = False
+                                    self.abort_cooldown_until = 0.0
+                                    self.verify_backoff_until = 0.0
+                                    self.contingency_state = "IDLE / ARMED"
+                                self.last_heartbeat_time = now_hb
+                                self.first_heartbeat_received = True
+                                self._healthy_recovery_streak = 0
+
+                                rearm_reason = (
+                                    "AUTO_REARM_AFTER_NON_SHUTDOWN"
+                                    if is_rearm
+                                    else "COOLDOWN_CLEARED_ON_STABLE_RECOVERY"
+                                )
+                                logger.info(
+                                    f"ESP32-C3 Sentry RE-ARMED from {addr[0]} "
+                                    f"({rearm_reason}, {self.stable_recovery_heartbeats_required} stable packets) -> IDLE / ARMED."
+                                )
+                                self._record_history(
+                                    "SENTRY_REARMED",
+                                    f"ESP32-C3 Sentry re-armed from {addr[0]} ({rearm_reason})",
+                                    {
+                                        "reason": rearm_reason,
+                                        "sentry_ip": addr[0],
+                                        "v_sense": payload.get("v_sense"),
+                                        "rssi": payload.get("rssi"),
+                                        "seq": payload.get("seq"),
+                                    },
+                                )
+                                self._send_udp_ack(sock, addr[0])
+                                if self._tray:
+                                    tray_title = (
+                                        "BCO: Sensor Terdeteksi Kembali"
+                                        if is_rearm
+                                        else "BCO: Cooldown Direset (Listrik Stabil)"
+                                    )
+                                    self._tray.notify(
+                                        tray_title,
+                                        f"ESP32 ({addr[0]}) stabil -> Sistem SIAGA.",
+                                        is_warning=False,
+                                    )
+                                self._write_live_state(
+                                    sentry_ip=addr[0],
+                                    payload={**payload, "sentry_ip": addr[0], "status": "HEALTHY"},
+                                )
+                                continue
+
                             was_unarmed = not self.first_heartbeat_received
-                            self.last_heartbeat_time = time.perf_counter()
+                            self.last_heartbeat_time = now_hb
                             self.first_heartbeat_received = True
+                            if self._in_countdown:
+                                self._countdown_recovery_streak += 1
+                                logger.info(
+                                    f"Countdown recovery heartbeat {self._countdown_recovery_streak}/"
+                                    f"{self.countdown_recovery_heartbeats_required} from {addr[0]}"
+                                )
                             if not self.contingency_triggered and self.contingency_state in (
                                 "WAITING_FOR_SENTRY",
                                 "SENTRY_DISCONNECTED (GATEWAY_OK)",
                                 "SENTRY_DEGRADED (UDP_DROP)",
+                                "ROUTER_DOWN (MAINS_OK)",
                                 "DISARMED_COOLDOWN",
                             ):
                                 self.contingency_state = "IDLE / ARMED"
@@ -465,6 +1146,17 @@ class MasterDaemon:
                                     f"ESP32-C3 Sentry connected from {addr[0]} "
                                     f"(v_sense={payload.get('v_sense')}V, rssi={payload.get('rssi')}dBm) -> ARMED."
                                 )
+                                self._record_history(
+                                    "SENTRY_ARMED",
+                                    f"ESP32-C3 Sentry connected from {addr[0]}",
+                                    {
+                                        "sentry_ip": addr[0],
+                                        "v_sense": payload.get("v_sense"),
+                                        "rssi": payload.get("rssi"),
+                                        "seq": payload.get("seq"),
+                                    },
+                                )
+                                self._send_udp_ack(sock, addr[0])
                             self._write_live_state(
                                 sentry_ip=addr[0],
                                 payload={**payload, "sentry_ip": addr[0], "status": "HEALTHY"},
@@ -483,6 +1175,18 @@ class MasterDaemon:
         finally:
             sock.close()
 
+    def _send_udp_ack(self, sock: socket.socket, target_ip: str) -> None:
+        """Best-effort BCO_ACK UDP reply informing ESP32 Sentry of AM5 IP."""
+        try:
+            ack_msg = json.dumps({
+                "cmd": "BCO_ACK",
+                "host": socket.gethostname().strip().upper(),
+                "desktop_ip": self.local_ip,
+            }).encode("utf-8")
+            sock.sendto(ack_msg, (target_ip, self.udp_port))
+        except Exception:
+            pass
+
     def _probe_gateway_active(self) -> bool:
         """Actively tests gateway reachability via TCP + native Win32 ICMP (zero subprocess)."""
         return probe_host_reachable(self.gateway_ip, check_tcp=True, timeout_ms=200)
@@ -492,6 +1196,10 @@ class MasterDaemon:
         if not _is_valid_ipv4(ip) or ip.startswith("127."):
             return False
         return probe_host_reachable(ip, check_tcp=False, timeout_ms=200)
+
+    def _scan_wifi_ssids(self) -> Tuple[List[str], Optional[str]]:
+        """Scans surrounding Wi-Fi SSIDs via active radio scan (wlanapi.dll -> netsh fallback)."""
+        return scan_wifi_ssids(interface_name="Wi-Fi", adapter_hint="RZ616", scan_wait_sec=2.2)
 
     def _gateway_watcher_worker(self):
         """Periodically tests TCP + native ICMP reachability to default gateway router (zero console flash)."""
@@ -507,6 +1215,11 @@ class MasterDaemon:
 
     def request_clean_stop(self, reason: str = "TRAY_MENU_STOP") -> None:
         """Cleanly halts the daemon (used by System Tray stop menu & signal handlers)."""
+        self._record_history(
+            "MANUAL_DAEMON_STOP",
+            f"Daemon stopped manually ({reason})",
+            {"reason": reason, "contingency_state": self.contingency_state},
+        )
         try:
             os.makedirs(self.log_dir, exist_ok=True)
             with open(self.stop_flag_path, "w", encoding="utf-8") as f:
@@ -602,6 +1315,10 @@ class MasterDaemon:
         gw_success = 0
         gw_fail = 0
         sentry_icmp_alive = False
+        beacon_scan_done = False
+        beacon_ssids: List[str] = []
+        beacon_scan_err: Optional[str] = None
+        mid_scan_at = min(3.5, max(0.2, self.disconnect_verify_sec) * 0.5)
         deadline = verify_started_at + max(0.2, self.disconnect_verify_sec)
         probes_done = 0
 
@@ -633,6 +1350,19 @@ class MasterDaemon:
                     sentry_icmp_alive = True
 
             probes_done += 1
+            now = time.perf_counter()
+
+            # Mid-window (~3.5s) active radio scan when gateway appears offline (Path B candidate)
+            if (not beacon_scan_done) and gw_success == 0 and (now - verify_started_at) >= mid_scan_at:
+                beacon_ssids, beacon_scan_err = self._scan_wifi_ssids()
+                beacon_scan_done = True
+                if self.last_heartbeat_time > verify_started_at:
+                    self.contingency_state = "IDLE / ARMED"
+                    self._write_live_state()
+                    return False, "RECOVERED_HEARTBEAT_DURING_VERIFY"
+                if SOFTAP_BEACON_SSID in beacon_ssids:
+                    break
+
             now = time.perf_counter()
             if now >= deadline and probes_done >= 2:
                 break
@@ -667,11 +1397,42 @@ class MasterDaemon:
             self._write_live_state()
             return False, "SENTRY_ALIVE_ICMP_ONLY"
 
-        # Case 2: Dual-Link Failure confirmed (ESP32 completely silent AND Gateway failed every active probe)
+        # Case 2: Path B Candidate (Gateway failed every active probe) -> check SoftAP Alive Beacon first!
         if gw_success == 0 and gw_fail >= 2:
+            if not beacon_scan_done:
+                beacon_ssids, beacon_scan_err = self._scan_wifi_ssids()
+                beacon_scan_done = True
+
+            if SOFTAP_BEACON_SSID in beacon_ssids:
+                logger.warning(
+                    f"Pre-trigger verification ABORTED Path B: Detected ESP32 SoftAP beacon '{SOFTAP_BEACON_SSID}' "
+                    f"while Gateway {self.gateway_ip} is unreachable -> ROUTER_DOWN_MAINS_OK (15s backoff)."
+                )
+                self.contingency_state = "ROUTER_DOWN (MAINS_OK)"
+                self.verify_backoff_until = time.perf_counter() + 15.0
+                self.last_verification_summary = {
+                    "path": "PATH_B_CANCELLED",
+                    "verified": False,
+                    "outcome": "ROUTER_DOWN_MAINS_OK",
+                    "beacon_ssid": SOFTAP_BEACON_SSID,
+                    "gw_success": gw_success,
+                    "gw_fail": gw_fail,
+                    "sentry_icmp_alive": sentry_icmp_alive,
+                    "scan_error": beacon_scan_err,
+                    "timestamp": time.time(),
+                }
+                self._write_live_state()
+                if self._tray:
+                    self._tray.notify(
+                        "BCO: Router Mati (Listrik PLN Aman)",
+                        f"Beacon '{SOFTAP_BEACON_SSID}' terdeteksi. Shutdown dibatalkan (backoff 15s).",
+                        is_warning=True,
+                    )
+                return False, "ROUTER_DOWN_MAINS_OK"
+
             verified_reason = (
-                f"VERIFIED_PATH_B_DUAL_LINK_FAILURE: ESP32 silent & Gateway {self.gateway_ip} "
-                f"failed {gw_fail}/{gw_fail} active verification probes"
+                f"VERIFIED_PATH_B_DUAL_LINK_FAILURE: ESP32 silent, beacon '{SOFTAP_BEACON_SSID}' absent, "
+                f"& Gateway {self.gateway_ip} failed {gw_fail}/{gw_fail} active verification probes"
             )
             self.last_verification_summary = {
                 "path": "PATH_B",
@@ -680,6 +1441,8 @@ class MasterDaemon:
                 "gw_success": gw_success,
                 "gw_fail": gw_fail,
                 "sentry_icmp_alive": sentry_icmp_alive,
+                "beacon_checked": beacon_scan_done,
+                "scan_error": beacon_scan_err,
                 "timestamp": time.time(),
             }
             logger.critical(f"Pre-trigger verification CONFIRMED: {verified_reason}")
@@ -745,6 +1508,7 @@ class MasterDaemon:
             self.contingency_triggered = True
             self.trigger_reason = trigger_reason
             self.contingency_state = "PRE_ALERT (COUNTDOWN)"
+            self.auditor = AuditLogger(log_dir=self.log_dir, dry_run=self.dry_run)
 
         self._write_live_state()
         logger.warning(f"!!! CONTINGENCY ACTIVATED: {trigger_reason} !!!")
@@ -755,33 +1519,60 @@ class MasterDaemon:
         )
 
         # -------------------------------------------------------------
-        # PHASE 1: Audio-Visual 10s Countdown Modal (with auto-recovery)
+        # PHASE 1: Admin Presence Confirmation Popup (or Proxmox Headless Bypass)
         # -------------------------------------------------------------
-        logger.info("Executing Phase 1: GUI Modal Countdown...")
-        self.auditor.record_event("PHASE_1_GUI", "COUNTDOWN_STARTED", {"seconds": self.countdown_seconds})
-
-        countdown_started_at = time.perf_counter()
-        is_sim_trigger = "SIMULATED" in str(trigger_reason).upper()
-        recovery_fn = None
-        if self.auto_cancel_countdown_on_recovery and not is_sim_trigger:
-            recovery_fn = lambda: self.last_heartbeat_time > countdown_started_at
-        stop_fn = lambda: self.is_stop_requested()
-
-        try:
-            countdown_result = run_countdown_modal(
-                countdown_seconds=self.countdown_seconds,
-                vocal_alert=True,
-                trigger_reason=trigger_reason,
-                recovery_check_fn=recovery_fn,
-                stop_check_fn=stop_fn,
+        if self.presence_prompt_mode == "headless_auto":
+            logger.info("Executing Phase 1: Bypassed GUI popup (presence_prompt_mode='headless_auto').")
+            self.auditor.record_event("PHASE_1_GUI", "HEADLESS_AUTO_BYPASS", {"mode": self.presence_prompt_mode})
+            countdown_result = "HEADLESS_AUTO"
+        else:
+            logger.info("Executing Phase 1: Admin Presence Confirmation Popup...")
+            self.auditor.record_event(
+                "PHASE_1_GUI",
+                "COUNTDOWN_STARTED",
+                {"seconds": self.countdown_seconds, "position": self.popup_position},
             )
-        except TypeError:
-            # Compatibility if a unit test monkeypatches run_countdown_modal with legacy signature
-            countdown_result = run_countdown_modal(
-                countdown_seconds=self.countdown_seconds,
-                vocal_alert=True,
-                trigger_reason=trigger_reason,
-            )
+
+            countdown_started_at = time.perf_counter()
+            self._countdown_recovery_streak = 0
+            self._in_countdown = True
+            is_sim_trigger = "SIMULATED" in str(trigger_reason).upper()
+            recovery_fn = None
+            if self.auto_cancel_countdown_on_recovery and not is_sim_trigger:
+                def _check_countdown_recovery() -> bool:
+                    if self.last_heartbeat_time <= countdown_started_at:
+                        return False
+                    if self._countdown_recovery_streak >= self.countdown_recovery_heartbeats_required:
+                        return True
+                    return self.countdown_recovery_heartbeats_required <= 1
+                recovery_fn = _check_countdown_recovery
+            stop_fn = lambda: self.is_stop_requested()
+
+            try:
+                try:
+                    countdown_result = run_countdown_modal(
+                        countdown_seconds=self.countdown_seconds,
+                        vocal_alert=False,
+                        trigger_reason=trigger_reason,
+                        recovery_check_fn=recovery_fn,
+                        stop_check_fn=stop_fn,
+                        position=self.popup_position,
+                    )
+                except TypeError:
+                    # Compatibility if a unit test monkeypatches run_countdown_modal with legacy signature
+                    countdown_result = run_countdown_modal(
+                        countdown_seconds=self.countdown_seconds,
+                        vocal_alert=False,
+                        trigger_reason=trigger_reason,
+                    )
+            except Exception as gui_exc:
+                logger.warning(
+                    f"Phase 1 GUI popup raised {type(gui_exc).__name__}: {gui_exc}. "
+                    "Falling back to EXPIRED for fail-safe mitigation."
+                )
+                countdown_result = "EXPIRED"
+            finally:
+                self._in_countdown = False
 
         self.auditor.record_phase_result("PHASE_1_GUI", {"result": countdown_result})
 
@@ -789,6 +1580,11 @@ class MasterDaemon:
             logger.warning("User requested FULL DAEMON STOP from countdown modal.")
             self.auditor.record_event("PHASE_1_GUI", "USER_STOPPED_DAEMON", {"action": "TERMINATE_DAEMON"})
             self.auditor.save_report()
+            self._record_history(
+                "BCO_PROTOCOL_TRIGGERED",
+                f"Trigger '{trigger_reason}' -> STOP_DAEMON",
+                {"trigger_reason": trigger_reason, "outcome": "STOP_DAEMON", "dry_run": self.dry_run},
+            )
             try:
                 os.makedirs(self.log_dir, exist_ok=True)
                 with open(self.stop_flag_path, "w", encoding="utf-8") as f:
@@ -808,18 +1604,44 @@ class MasterDaemon:
             logger.info("Power/ESP32 heartbeat recovered during countdown! Auto-cancelling mitigation.")
             self.auditor.record_event("PHASE_1_GUI", "AUTO_CANCELLED_RECOVERED", {"action": "RESUME_ARMED"})
             self.auditor.save_report()
+            self._record_history(
+                "BCO_PROTOCOL_TRIGGERED",
+                f"Trigger '{trigger_reason}' -> AUTO_CANCELLED_RECOVERED",
+                {
+                    "trigger_reason": trigger_reason,
+                    "outcome": "AUTO_CANCELLED_RECOVERED",
+                    "dry_run": self.dry_run,
+                    "required_heartbeats": self.countdown_recovery_heartbeats_required,
+                },
+            )
             with self.pipeline_lock:
                 self.contingency_triggered = False
                 self.trigger_reason = ""
                 self.contingency_state = "IDLE / ARMED"
                 self._pending_fast_path_reason = None
+                self._countdown_recovery_streak = 0
+                self._healthy_recovery_streak = 0
+                self.abort_cooldown_until = 0.0
+                self.verify_backoff_until = 0.0
+                self.first_heartbeat_received = True
             self._write_live_state()
+            if self._tray:
+                self._tray.notify(
+                    "BCO: Listrik Pulih — Shutdown Dibatalkan",
+                    f"Sensor stabil ({self.countdown_recovery_heartbeats_required} paket HEALTHY). Sistem kembali SIAGA.",
+                    is_warning=False,
+                )
             return False
 
         if countdown_result == "CANCELLED":
-            logger.info("User pressed Abort. Halting mitigation pipeline and entering abort cooldown.")
-            self.auditor.record_event("PHASE_1_GUI", "USER_ABORTED", {"action": "RESUME_MONITORING"})
+            logger.info("Admin confirmed presence (Manual Override). Skipping Office Save/EndTask/Shutdown and entering cooldown.")
+            self.auditor.record_event("PHASE_1_GUI", "ADMIN_PRESENT_MANUAL_OVERRIDE", {"action": "RESUME_MONITORING"})
             self.auditor.save_report()
+            self._record_history(
+                "BCO_PROTOCOL_TRIGGERED",
+                f"Trigger '{trigger_reason}' -> CANCELLED (Admin Manual Override)",
+                {"trigger_reason": trigger_reason, "outcome": "CANCELLED", "dry_run": self.dry_run},
+            )
             now_reset = time.perf_counter()
             with self.pipeline_lock:
                 self.contingency_triggered = False
@@ -830,11 +1652,20 @@ class MasterDaemon:
             self.last_heartbeat_time = now_reset
             self.start_time = now_reset
             self.first_heartbeat_received = False
+            self._healthy_recovery_streak = 0
             self._write_live_state()
             return False
 
+        if countdown_result == "EXECUTE_NOW":
+            logger.warning("Admin confirmed immediate autonomous execution (EXECUTE_NOW).")
+            self.auditor.record_event("PHASE_1_GUI", "USER_CONFIRMED_AUTO_RUN", {"action": "EXECUTE_MITIGATION"})
+
         self.contingency_state = "EXECUTING_MITIGATION"
         self._write_live_state()
+
+        # Pre-Mitigation forensic snapshot of important & render workloads
+        pre_snap = capture_important_apps_snapshot(redact_browser_titles=self.redact_browser_window_titles)
+        self.auditor.record_event("PRE_MITIGATION_SNAPSHOT", "IMPORTANT_APPS", pre_snap)
 
         # -------------------------------------------------------------
         # PHASE 2: Office Document Rescue (Word, Excel, PowerPoint)
@@ -852,35 +1683,180 @@ class MasterDaemon:
         # PHASE 3: Process Mitigation (WM_CLOSE to Non-Whitelist)
         # -------------------------------------------------------------
         logger.info("Executing Phase 3: Process Mitigation...")
-        self.auditor.record_event("PHASE_3_PROCESS", "SCAN_AND_NOTIFY", {"dry_run": self.dry_run})
+        self.auditor.record_event(
+            "PHASE_3_PROCESS",
+            "SCAN_AND_NOTIFY",
+            {"dry_run": self.dry_run, "browser_close_mode": self.browser_close_mode},
+        )
 
-        process_summary = mitigate_processes(dry_run=self.dry_run)
+        process_summary = mitigate_processes(
+            dry_run=self.dry_run,
+            browser_grace_sec=self.browser_grace_sec,
+            render_grace_sec=self.render_grace_sec,
+            browser_close_mode=self.browser_close_mode,
+        )
         self.auditor.record_phase_result("PHASE_3_PROCESS", process_summary)
 
+        # Post-Mitigation forensic snapshot (before Phase 4 shutdown / flush)
+        post_snap = capture_important_apps_snapshot(redact_browser_titles=self.redact_browser_window_titles)
+        self.auditor.record_event("POST_MITIGATION_SNAPSHOT", "IMPORTANT_APPS", post_snap)
+
         # -------------------------------------------------------------
-        # PHASE 4: Audit Finalization & OS Shutdown
+        # PHASE 4: Pre-Shutdown Verification Gate, Flush & OS Shutdown
         # -------------------------------------------------------------
-        logger.info("Executing Phase 4: Audit Finalization & OS Shutdown...")
+        logger.info("Executing Phase 4: Pre-Shutdown Verification & Audit Finalization...")
+        office_saved = int((office_summary or {}).get("total_documents_saved", 0)) if isinstance(office_summary, dict) else 0
+        office_errors = int((office_summary or {}).get("total_errors", 0)) if isinstance(office_summary, dict) else 0
+        apps_mitigated = int((process_summary or {}).get("mitigated_count", 0)) if isinstance(process_summary, dict) else 0
+        mandatory_endtask = int((process_summary or {}).get("mandatory_endtask_count", 0)) if isinstance(process_summary, dict) else 0
+        escalated_cnt = int((process_summary or {}).get("escalated_terminated_count", 0)) if isinstance(process_summary, dict) else 0
+        remaining_endtask = int((process_summary or {}).get("remaining_endtask_count", 0)) if isinstance(process_summary, dict) else 0
+        pre_shutdown_verify = {
+            "office_saved": office_saved,
+            "office_errors": office_errors,
+            "apps_mitigated": apps_mitigated,
+            "mandatory_endtask_count": mandatory_endtask,
+            "escalated_terminated_count": escalated_cnt,
+            "remaining_endtask_count": remaining_endtask,
+            "flush_seconds": self.post_mitigation_flush_sec if not self.dry_run else 0.0,
+        }
+        logger.info(
+            f"[PRE-SHUTDOWN VERIFY] OfficeSaved={office_saved}, OfficeErrors={office_errors}, "
+            f"AppsMitigated={apps_mitigated}, MandatoryEndTask={mandatory_endtask}, "
+            f"Escalated={escalated_cnt}, RemainingEndTask={remaining_endtask}"
+        )
+        if not self.dry_run and self.post_mitigation_flush_sec > 0:
+            logger.info(f"Waiting {self.post_mitigation_flush_sec:.1f}s for disk/NTFS write flush before Phase 4 finalization...")
+            time.sleep(self.post_mitigation_flush_sec)
+
+        shutdown_allowed = (not self.dry_run) and self.enable_os_shutdown
+        phase4_status = (
+            "EXECUTING_SHUTDOWN"
+            if shutdown_allowed
+            else ("SIMULATED_SUCCESS" if self.dry_run else "SHUTDOWN_DISABLED")
+        )
         self.auditor.record_phase_result(
             "PHASE_4_SHUTDOWN",
-            {"dry_run": self.dry_run, "status": "SIMULATED_SUCCESS" if self.dry_run else "EXECUTING_SHUTDOWN"}
+            {
+                "dry_run": self.dry_run,
+                "enable_os_shutdown": self.enable_os_shutdown,
+                "pre_shutdown_verify": pre_shutdown_verify,
+                "status": phase4_status,
+            },
         )
         report_file = self.auditor.save_report()
         logger.info(f"Final forensic audit report saved to: {report_file}")
+
+        saved_docs: List[str] = []
+        if isinstance(office_summary, dict):
+            details = office_summary.get("details") or {}
+            for app_res in details.values():
+                if isinstance(app_res, dict):
+                    saved_docs.extend(app_res.get("saved_documents") or [])
+
+        recovery_payload = {
+            "session_id": self.auditor.session_id,
+            "timestamp_wib": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S WIB"),
+            "host_name": socket.gethostname().strip().upper(),
+            "trigger_reason": trigger_reason,
+            "dry_run": self.dry_run,
+            "enable_os_shutdown": self.enable_os_shutdown,
+            "saved_documents": saved_docs,
+            "pre_mitigation_snapshot": pre_snap,
+            "post_mitigation_snapshot": post_snap,
+            "pre_shutdown_verify": pre_shutdown_verify,
+            "audit_report_path": report_file,
+            "acknowledged": bool(self.dry_run),
+        }
+        try:
+            os.makedirs(self.log_dir, exist_ok=True)
+            tmp_rec = self.recovery_state_path + ".tmp"
+            with open(tmp_rec, "w", encoding="utf-8") as rf:
+                json.dump(recovery_payload, rf, indent=2, ensure_ascii=False)
+            os.replace(tmp_rec, self.recovery_state_path)
+        except Exception as rec_err:
+            logger.debug(f"Could not write recovery state file: {rec_err}")
+
+        self._record_history(
+            "BCO_PROTOCOL_TRIGGERED",
+            f"Trigger '{trigger_reason}' -> {countdown_result} ({phase4_status})",
+            {
+                "trigger_reason": trigger_reason,
+                "outcome": countdown_result,
+                "phase4_status": phase4_status,
+                "dry_run": self.dry_run,
+                "enable_os_shutdown": self.enable_os_shutdown,
+                "office_saved": office_saved,
+                "apps_mitigated": apps_mitigated,
+                "mandatory_endtask_count": mandatory_endtask,
+                "audit_report_path": report_file,
+            },
+        )
 
         if self.dry_run:
             self.contingency_state = "DRY_RUN_COMPLETED"
             self._write_live_state()
             logger.info("==========================================================================")
             logger.info("[DRY_RUN PROTECTED] Simulasi pemadaman OS berhasil tanpa shutdown nyata.")
-            logger.info("Command: shutdown /s /f /t 0 (DILEWATI KARENA DRY_RUN = TRUE)")
+            logger.info("Command: shutdown /s /f /t 3 (DILEWATI KARENA DRY_RUN = TRUE)")
             logger.info("==========================================================================")
+            if self.auto_rearm_on_non_shutdown:
+                self._enter_auto_rearm_wait()
+                return False
+        elif not self.enable_os_shutdown:
+            self.contingency_state = "MITIGATION_COMPLETED (SHUTDOWN_DISABLED)"
+            self._write_live_state()
+            logger.warning("==========================================================================")
+            logger.warning("[SHUTDOWN DISABLED] Penyelamatan Office & mitigasi proses selesai.")
+            logger.warning("Command: shutdown /s /f /t 3 (DILEWATI KARENA enable_os_shutdown = FALSE)")
+            logger.warning("==========================================================================")
+            if self.auto_rearm_on_non_shutdown:
+                self._enter_auto_rearm_wait()
+                return False
         else:
             self.contingency_state = "SHUTDOWN_EXECUTING"
             self._write_live_state()
             logger.critical("PERINGATAN: Mengeksekusi penutupan sistem operasi nyata...")
-            subprocess.run(["shutdown", "/s", "/f", "/t", "0"], creationflags=CREATE_NO_WINDOW)
+            for lg_name in ("BCO", ""):
+                for h in list(logging.getLogger(lg_name).handlers):
+                    try:
+                        h.flush()
+                    except Exception:
+                        pass
+            subprocess.run(
+                [
+                    "shutdown",
+                    "/s",
+                    "/f",
+                    "/t",
+                    "3",
+                    "/c",
+                    "BCO: Blackout Contingency Shutdown (Save & End-Task Complete)",
+                ],
+                creationflags=CREATE_NO_WINDOW,
+            )
         return True
+
+    def _enter_auto_rearm_wait(self) -> None:
+        """Reset pipeline state after non-shutdown completion and await stable ESP32 re-arm."""
+        logger.info(
+            "[AUTO-REARM] Mode non-shutdown aktif: daemon tetap hidup dalam status "
+            "WAITING_FOR_SENTRY (AUTO_REARM) menunggu ESP32 menyala kembali."
+        )
+        now_rearm = time.perf_counter()
+        with self.pipeline_lock:
+            self.contingency_triggered = False
+            self.trigger_reason = ""
+            self._pending_fast_path_reason = None
+            self._awaiting_rearm = True
+            self._healthy_recovery_streak = 0
+            self.first_heartbeat_received = False
+            self.abort_cooldown_until = 0.0
+            self.verify_backoff_until = 0.0
+            self.contingency_state = "WAITING_FOR_SENTRY (AUTO_REARM)"
+            self.last_heartbeat_time = now_rearm
+            self.start_time = now_rearm
+        self._write_live_state()
 
     def _should_start_tray(self) -> bool:
         if not self.enable_tray_icon:
@@ -892,7 +1868,25 @@ class MasterDaemon:
         return os.name == "nt"
 
     def run_daemon(self):
-        """Main supervision loop implementing active pre-trigger verification & 3-path decision tree."""
+        """Main supervision loop implementing host lock, startup auto-scan, active verify & 3-path decision tree."""
+        auth_ok, auth_msg = verify_host_authorization(
+            allowed_hostnames=self.allowed_hostnames,
+            require_install_marker=self.require_install_marker,
+            marker_path=self.install_marker_path,
+        )
+        if not auth_ok:
+            logger.critical(f"UNAUTHORIZED_HOST_BLOCKED: {auth_msg}")
+            self._record_history(
+                "UNAUTHORIZED_HOST_BLOCKED",
+                auth_msg,
+                {"host_name": socket.gethostname().strip().upper()},
+            )
+            self.contingency_state = "UNAUTHORIZED_HOST"
+            self.running = False
+            self._write_live_state()
+            self._remove_pid_file()
+            return
+
         self.running = True
         self.start_time = time.perf_counter()
         self.last_heartbeat_time = self.start_time
@@ -904,13 +1898,37 @@ class MasterDaemon:
         self._write_pid_file()
         self._write_live_state()
 
-        logger.info("=== Blackout Contingency Orchestrator Daemon Started (v1.4 Hardened + System Tray) ===")
+        start_event_type = "SYSTEM_BOOT_AUTORUN" if self.launch_mode == "AUTO_RUN_STARTUP" else "DAEMON_STARTED_MANUAL"
+        self._record_history(
+            start_event_type,
+            f"BCO Daemon started ({self.launch_mode})",
+            {
+                "launch_mode": self.launch_mode,
+                "dry_run": self.dry_run,
+                "enable_os_shutdown": self.enable_os_shutdown,
+                "udp_port": self.udp_port,
+                "gateway_ip": self.gateway_ip,
+                "host_auth": auth_msg,
+            },
+        )
+
+        logger.info(f"=== Blackout Contingency Orchestrator {BCO_DISPLAY_NAME} Started ===")
         logger.info(
-            f"Config: HeartbeatTimeout={self.heartbeat_timeout_sec}s, "
+            f"Config: HostAuth={auth_msg}, HeartbeatTimeout={self.heartbeat_timeout_sec}s, "
             f"DisconnectVerify={self.disconnect_verify_sec}s, FastPathVerify={self.fast_path_verify_sec}s, "
             f"RequireHeartbeatToArm={self.require_heartbeat_to_arm}, AllowPathC={self.allow_path_c_trigger}, "
-            f"Gateway={self.gateway_ip}, UDP={self.udp_port}, Countdown={self.countdown_seconds}s, DryRun={self.dry_run}"
+            f"Gateway={self.gateway_ip}, UDP={self.udp_port}, Countdown={self.countdown_seconds}s, "
+            f"PresenceMode={self.presence_prompt_mode}, PopupPos={self.popup_position}, "
+            f"DryRun={self.dry_run}, EnableShutdown={self.enable_os_shutdown}"
         )
+        if self.presence_prompt_mode == "interactive_corner_prompt" and sys.platform == "win32":
+            desk = get_current_desktop_name()
+            if desk and desk.lower() != "default":
+                logger.warning(
+                    f"NON_INTERACTIVE_DESKTOP_DETECTED: Daemon running on desktop '{desk}' (not 'Default'). "
+                    "Interactive popup and user windows will NOT be visible on the main screen; "
+                    "launch via RUN_BCO.bat from Windows Explorer instead."
+                )
 
         if self._should_start_tray():
             self._tray = SystemTrayIndicator(
@@ -918,6 +1936,8 @@ class MasterDaemon:
                 on_stop_request=lambda: self.request_clean_stop("TRAY_MENU"),
                 log_file_path=self.log_file_path,
                 icon_dir=os.path.join(self.log_dir, "icons"),
+                history_file_path=self.history_log_path,
+                on_os_shutdown=self._handle_manual_os_shutdown,
             )
             self._tray.start()
 
@@ -927,12 +1947,26 @@ class MasterDaemon:
         t_udp.start()
         t_gw.start()
 
+        if self.auto_scan_on_startup:
+            def _auto_scan_bg():
+                try:
+                    self.run_startup_auto_scan()
+                    self._write_live_state()
+                except Exception as exc:
+                    logger.debug(f"Startup auto-scan error: {exc}")
+            threading.Thread(target=_auto_scan_bg, daemon=True).start()
+
         try:
             last_state_write = 0.0
             last_health_log = self.start_time
             while self.running:
                 if self.is_stop_requested():
                     logger.warning("Stop flag detected (bco_stop.flag). Shutting down daemon cleanly.")
+                    self._record_history(
+                        "MANUAL_DAEMON_STOP",
+                        "Daemon stopped by external stop flag (bco_stop.flag)",
+                        {"reason": "STOP_FLAG", "contingency_state": self.contingency_state},
+                    )
                     self.contingency_state = "STOPPED_BY_USER"
                     self.running = False
                     self._write_live_state()
@@ -984,6 +2018,11 @@ class MasterDaemon:
                 self._wakeup_event.wait(timeout=0.05)
         except KeyboardInterrupt:
             logger.info("Daemon interrupted by user (Ctrl+C). Exiting cleanly.")
+            self._record_history(
+                "MANUAL_DAEMON_STOP",
+                "Daemon interrupted by user (Ctrl+C)",
+                {"reason": "KEYBOARD_INTERRUPT", "contingency_state": self.contingency_state},
+            )
         finally:
             self.running = False
             if self._tray:
@@ -995,6 +2034,11 @@ class MasterDaemon:
 def _install_signal_handlers(daemon: MasterDaemon) -> None:
     def _handle_stop(signum, frame):
         logger.info(f"Received stop signal ({signum}). Exiting daemon cleanly.")
+        daemon._record_history(
+            "MANUAL_DAEMON_STOP",
+            f"Daemon stopped by signal ({signum})",
+            {"reason": f"SIGNAL_{signum}", "contingency_state": daemon.contingency_state},
+        )
         daemon.contingency_state = "STOPPED_BY_SIGNAL"
         daemon.running = False
         daemon._wakeup_event.set()

@@ -1,0 +1,10 @@
+{
+  "_comment": "Copy to orchestrator_config.local.json (gitignored) to enable LIVE mode on your PC. Set enable_os_shutdown true only after dry-run + LIVE Save&End-Task tests pass.",
+  "dry_run": false,
+  "enable_os_shutdown": false,
+  "allowed_hostnames": [
+    "YOUR-PC-HOSTNAME"
+  ],
+  "require_install_marker": true,
+  "gateway_ip": "auto"
+}

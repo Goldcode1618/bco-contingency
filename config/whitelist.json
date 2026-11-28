@@ -128,5 +128,60 @@
     "WINWORD.EXE",
     "EXCEL.EXE",
     "POWERPNT.EXE"
+  ],
+  "endtask_targets": [
+    "chrome.exe",
+    "msedge.exe",
+    "brave.exe",
+    "firefox.exe",
+    "opera.exe",
+    "Discord.exe",
+    "DiscordSystemHelper.exe",
+    "steam.exe",
+    "steamwebhelper.exe",
+    "WhatsApp.Root.exe",
+    "Telegram.exe",
+    "IDMan.exe",
+    "TeamViewer.exe",
+    "NVIDIA Broadcast.exe",
+    "wallpaper64.exe"
+  ],
+  "browser_graceful_targets": [
+    "chrome.exe",
+    "msedge.exe",
+    "brave.exe",
+    "firefox.exe",
+    "opera.exe"
+  ],
+  "render_and_creative_targets": [
+    "blender.exe",
+    "Resolve.exe",
+    "ffmpeg.exe",
+    "HandBrakeCLI.exe",
+    "SLDWORKS.exe",
+    "AfterFX.exe",
+    "Adobe Premiere Pro.exe",
+    "obs64.exe",
+    "acad.exe"
+  ],
+  "important_app_monitors": [
+    "WINWORD.EXE",
+    "EXCEL.EXE",
+    "POWERPNT.EXE",
+    "chrome.exe",
+    "msedge.exe",
+    "brave.exe",
+    "firefox.exe",
+    "Code.exe",
+    "Antigravity.exe",
+    "Antigravity IDE.exe",
+    "terminal64.exe",
+    "blender.exe",
+    "Resolve.exe",
+    "SLDWORKS.exe",
+    "ffmpeg.exe",
+    "obs64.exe",
+    "Discord.exe",
+    "steam.exe"
   ]
 }

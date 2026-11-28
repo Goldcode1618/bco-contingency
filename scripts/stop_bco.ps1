@@ -55,6 +55,15 @@ if ($RemoveAutostart) {
         Remove-Item $ShortcutPath -Force
         Write-Host "[OK] Removed Startup shortcut: $ShortcutPath" -ForegroundColor Yellow
     }
+    $RunKeyPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+    $RunValueName = "BCO_Contingency_Daemon"
+    if (Test-Path $RunKeyPath) {
+        $existingRun = Get-ItemProperty -Path $RunKeyPath -Name $RunValueName -ErrorAction SilentlyContinue
+        if ($existingRun) {
+            Remove-ItemProperty -Path $RunKeyPath -Name $RunValueName -ErrorAction SilentlyContinue
+            Write-Host "[OK] Removed Registry Run autostart: $RunKeyPath\$RunValueName" -ForegroundColor Yellow
+        }
+    }
 }
 
 Write-Host "[DONE] BCO stopped cleanly. Force-terminated: $stopped. Stop flag set at: $StopFlag" -ForegroundColor Cyan

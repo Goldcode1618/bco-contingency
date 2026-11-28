@@ -37,6 +37,11 @@
 #define V_SENSE_DROP_MV     2000                   // Drop threshold: < 2.00V
 #define V_SENSE_RECOVER_MV  2200                   // Hysteresis recovery: > 2.20V
 
+// SoftAP Alive Beacon (Anti-False-Positive when Home Router dies while Mains stays healthy)
+#define SOFTAP_BEACON_SSID          "BCO_MAINS_OK_NO_ROUTER"
+#define SOFTAP_ACTIVATION_DELAY_MS  1500
+#define WIFI_RETRY_INTERVAL_MS      15000
+
 // -----------------------------------------------------------------------------------
 // GLOBAL INSTANCES & STATE
 // -----------------------------------------------------------------------------------
@@ -47,10 +52,12 @@ Preferences prefs;
 unsigned long lastHeartbeatMillis = 0;
 unsigned long lastLedBlinkMillis = 0;
 unsigned long lastWifiCheckMillis = 0;
+unsigned long wifiDisconnectedSince = 0;
 uint8_t wifiRetryCount = 0;
 uint32_t packetSequence = 0;
 bool ledState = false;
 bool udpStarted = false;
+bool softApActive = false;
 
 // Grid state: 1 = Normal Grid Healthy, 0 = Mains Blackout / Drop
 int currentGridState = 1;
@@ -79,16 +86,19 @@ IPAddress getBroadcastIP() {
 }
 
 String getFallbackUnicastIP() {
+  String savedFallback = prefs.getString("fallback_ip", "");
+  if (savedFallback.length() > 0) {
+    IPAddress parsed;
+    if (parsed.fromString(savedFallback) && (uint32_t)parsed != 0) {
+      return parsed.toString();
+    }
+  }
   String activeSsid = WiFi.SSID();
   if (activeSsid == WIFI_SECONDARY_SSID) {
     return String(UDP_FALLBACK_CAMPUS_IP);
   }
   if (activeSsid == WIFI_PRIMARY_SSID) {
     return String(UDP_FALLBACK_HOME_IP);
-  }
-  String savedFallback = prefs.getString("fallback_ip", "");
-  if (savedFallback.length() > 0) {
-    return savedFallback;
   }
   return String(UDP_FALLBACK_HOME_IP);
 }
@@ -148,15 +158,43 @@ void printDiagnostics() {
   Serial.printf("GPIO 2 Calib mV : %lu mV (%.3f V)\n", (unsigned long)mv, mv / 1000.0f);
   Serial.printf("Grid State      : %d (%s)\n", currentGridState, currentGridState == 1 ? "HEALTHY" : "MAINS_FAIL");
   Serial.printf("Wi-Fi Status    : %d (%s)\n", WiFi.status(), WiFi.status() == WL_CONNECTED ? "CONNECTED" : "DISCONNECTED");
+  Serial.printf("SoftAP Beacon   : %s (%s)\n", softApActive ? "ACTIVE" : "INACTIVE", SOFTAP_BEACON_SSID);
+  Serial.printf("UDP Fallback    : %s:%d\n", getFallbackUnicastIP().c_str(), UDP_PORT);
   if (WiFi.status() == WL_CONNECTED) {
     Serial.printf("SSID / RSSI     : %s (%d dBm)\n", WiFi.SSID().c_str(), WiFi.RSSI());
     Serial.printf("Local IP / Mask : %s / %s\n", WiFi.localIP().toString().c_str(), WiFi.subnetMask().toString().c_str());
     Serial.printf("Gateway IP      : %s\n", WiFi.gatewayIP().toString().c_str());
     Serial.printf("UDP Broadcast   : %s:%d\n", getBroadcastIP().toString().c_str(), UDP_PORT);
-    Serial.printf("UDP Fallback    : %s:%d\n", getFallbackUnicastIP().c_str(), UDP_PORT);
   }
-  Serial.println("Commands: 's'=status, 'n'=scan Wi-Fi, 'w:SSID,PASS'=save Wi-Fi to NVS, 'c'=clear NVS Wi-Fi");
+  Serial.println("Commands: 's'=status, 'n'=scan Wi-Fi, 'w:SSID,PASS'=save Wi-Fi, 'f:IP'=save fallback IP, 'c'=clear NVS");
   Serial.println("--------------------------------");
+}
+
+void startSoftApBeacon() {
+  if (softApActive) {
+    return;
+  }
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.setTxPower(WIFI_POWER_11dBm);
+  bool ok = WiFi.softAP(SOFTAP_BEACON_SSID, nullptr, 1, 0, 1);
+  if (ok) {
+    softApActive = true;
+    Serial.printf("[SOFTAP-BEACON] Activated '%s' (Mains OK while Router offline, AP IP=%s)\n",
+                  SOFTAP_BEACON_SSID, WiFi.softAPIP().toString().c_str());
+  } else {
+    Serial.println("[SOFTAP-BEACON] Failed to start SoftAP beacon!");
+  }
+}
+
+void stopSoftApBeacon(const char* reason) {
+  if (!softApActive) {
+    return;
+  }
+  WiFi.softAPdisconnect(true);
+  WiFi.mode(WIFI_STA);
+  WiFi.setTxPower(WIFI_POWER_11dBm);
+  softApActive = false;
+  Serial.printf("[SOFTAP-BEACON] Deactivated (%s).\n", reason);
 }
 
 void scanNetworks() {
@@ -198,6 +236,17 @@ void handleSerialCommands() {
         printDiagnostics();
       } else if (serialCmdBuffer.equalsIgnoreCase("n")) {
         scanNetworks();
+      } else if (serialCmdBuffer.startsWith("f:") || serialCmdBuffer.startsWith("F:")) {
+        String ipStr = serialCmdBuffer.substring(2);
+        ipStr.trim();
+        IPAddress parsedIp;
+        if (parsedIp.fromString(ipStr) && (uint32_t)parsedIp != 0) {
+          String normalizedIp = parsedIp.toString();
+          prefs.putString("fallback_ip", normalizedIp);
+          Serial.printf("[NVS] Saved fallback_ip '%s'.\n", normalizedIp.c_str());
+        } else {
+          Serial.println("[ERR] Invalid IPv4. Format: f:<IP_DESKTOP> (non-zero IPv4)");
+        }
       } else if (serialCmdBuffer.equalsIgnoreCase("f")) {
         benchFailInjected = true;
         Serial.println("[SERIAL] Forced bench fail state.");
@@ -346,19 +395,59 @@ void loop() {
   // Always process serial commands even when Wi-Fi is disconnected
   handleSerialCommands();
 
-  // 1. Check Wi-Fi Connection State (let AutoReconnect work cleanly; fallback WiFiMulti after 30s)
+  // 1. Always sense AC grid state on every loop cycle (even if Wi-Fi is disconnected)
+  uint32_t mvInstant = readInstantSenseMv();
+  float vSenseInstant = mvInstant / 1000.0f;
+
+  if (mvInstant < V_SENSE_DROP_MV) {
+    if (softApActive) {
+      stopSoftApBeacon("MAINS_DROP_DETECTED");
+    }
+    if (currentGridState == 1 || !emergencyBurstSent) {
+      currentGridState = 0;
+      emergencyBurstSent = true;
+      if (WiFi.status() == WL_CONNECTED) {
+        sendEmergencyMainsFailBurst(vSenseInstant, WiFi.RSSI());
+      } else {
+        Serial.printf("[MAINS-DROP-OFFLINE] V_sense=%.3fV < 2.00V while Wi-Fi disconnected.\n", vSenseInstant);
+      }
+    }
+  } else if (mvInstant > V_SENSE_RECOVER_MV) {
+    if (currentGridState == 0) {
+      currentGridState = 1;
+      emergencyBurstSent = false;
+      Serial.println("[BCO-SENTRY] AC Mains Restored!");
+    }
+  }
+
+  // 2. Check Wi-Fi Connection State & SoftAP Alive Beacon (Anti-False-Positive Router Mati)
   if (WiFi.status() != WL_CONNECTED) {
-    if (currentMillis - lastWifiCheckMillis >= 15000) {
+    if (wifiDisconnectedSince == 0) {
+      wifiDisconnectedSince = currentMillis;
+    }
+    unsigned long discDuration = currentMillis - wifiDisconnectedSince;
+
+    // Activate SoftAP beacon once disconnected >= 1.5s AND Mains healthy (>= 2.20V)
+    if (!softApActive && discDuration >= SOFTAP_ACTIVATION_DELAY_MS && mvInstant >= V_SENSE_RECOVER_MV) {
+      startSoftApBeacon();
+    }
+
+    // Reconnect attempt interval >= 15s (non-aggressive when SoftAP is active to avoid channel hopping disruption)
+    if (currentMillis - lastWifiCheckMillis >= WIFI_RETRY_INTERVAL_MS) {
       lastWifiCheckMillis = currentMillis;
       wifiRetryCount++;
       String customSsid = prefs.getString("ssid", "");
-      if (customSsid.length() == 0 || wifiRetryCount >= 2) {
+      if (softApActive) {
+        Serial.printf("[BCO-SENTRY] SoftAP beacon active; gentle STA reconnect attempt #%u...\n", wifiRetryCount);
+        esp_wifi_connect();
+      } else if (customSsid.length() == 0 || wifiRetryCount >= 2) {
         Serial.println("[BCO-SENTRY] Retrying Wi-Fi via WiFiMulti fallback...");
         wifiMulti.run(6000);
       } else {
         Serial.printf("[BCO-SENTRY] Waiting for '%s' (status=%d)...\n", customSsid.c_str(), WiFi.status());
       }
     }
+
     if (currentMillis - lastLedBlinkMillis >= 100) {
       lastLedBlinkMillis = currentMillis;
       ledState = !ledState;
@@ -367,29 +456,15 @@ void loop() {
     return;
   }
 
+  wifiDisconnectedSince = 0;
   wifiRetryCount = 0;
+  if (softApActive) {
+    stopSoftApBeacon("WIFI_RECONNECTED");
+  }
 
   if (!udpStarted) {
     udpClient.begin(UDP_PORT);
     udpStarted = true;
-  }
-
-  // 2. FAST-PATH DROP DETECTION (Checked on EVERY loop cycle)
-  uint32_t mvInstant = readInstantSenseMv();
-  float vSenseInstant = mvInstant / 1000.0f;
-
-  if (mvInstant < V_SENSE_DROP_MV) {
-    if (currentGridState == 1 || !emergencyBurstSent) {
-      currentGridState = 0;
-      emergencyBurstSent = true;
-      sendEmergencyMainsFailBurst(vSenseInstant, WiFi.RSSI());
-    }
-  } else {
-    if (currentGridState == 0 && mvInstant > V_SENSE_RECOVER_MV) {
-      currentGridState = 1;
-      emergencyBurstSent = false;
-      Serial.println("[BCO-SENTRY] AC Mains Restored!");
-    }
   }
 
   // 3. ROUTINE TELEMETRY (4Hz, Every 250 ms when Mains Healthy)

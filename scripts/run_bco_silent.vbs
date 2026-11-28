@@ -6,7 +6,7 @@
 
 Option Explicit
 
-Dim fso, wmi, procs, shell, scriptDir, repoDir, daemonPath, stopFlagPath, forceStart, arg, pythonwExe
+Dim fso, wmi, procs, shell, scriptDir, repoDir, daemonPath, stopFlagPath, forceStart, autorunFlag, arg, pythonwExe
 
 Set fso = CreateObject("Scripting.FileSystemObject")
 Set shell = CreateObject("Wscript.Shell")
@@ -17,9 +17,12 @@ daemonPath = repoDir & "\src\bco_daemon.py"
 stopFlagPath = "C:\Contingency_Backup\Logs\bco_stop.flag"
 
 forceStart = False
+autorunFlag = False
 For Each arg In WScript.Arguments
     If LCase(arg) = "--force" Or LCase(arg) = "/force" Or LCase(arg) = "--clear-stop" Then
         forceStart = True
+    ElseIf LCase(arg) = "--autorun" Or LCase(arg) = "/autorun" Then
+        autorunFlag = True
     End If
 Next
 
@@ -48,5 +51,11 @@ If fso.FileExists(preferredPythonw) Then
     pythonwExe = """" & preferredPythonw & """"
 End If
 
+Dim daemonArgs
+daemonArgs = """" & daemonPath & """"
+If autorunFlag Then
+    daemonArgs = daemonArgs & " --autorun"
+End If
+
 shell.CurrentDirectory = repoDir
-shell.Run pythonwExe & " """ & daemonPath & """", 0, False
+shell.Run pythonwExe & " " & daemonArgs, 0, False

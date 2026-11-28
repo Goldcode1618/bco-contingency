@@ -32,6 +32,11 @@ from rich.layout import Layout
 from rich.panel import Panel
 from rich import box
 
+try:
+    from version import BCO_VERSION
+except ImportError:
+    BCO_VERSION = "1.0.0"
+
 # Ensure UTF-8 output on Windows terminal
 try:
     if hasattr(sys.stdout, "reconfigure"):
@@ -44,6 +49,7 @@ except Exception:
 # Workstation AM5 configuration defaults
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONFIG_PATH = os.path.join(ROOT_DIR, "config", "orchestrator_config.json")
+CONFIG_LOCAL_PATH = os.path.join(ROOT_DIR, "config", "orchestrator_config.local.json")
 WHITELIST_PATH = os.path.join(ROOT_DIR, "config", "whitelist.json")
 BACKUP_DIR = "C:\\Contingency_Backup"
 LOG_DIR = os.path.join(BACKUP_DIR, "Logs")
@@ -59,7 +65,7 @@ def is_daemon_ipc_fresh(max_age_sec: float = 2.5) -> bool:
     try:
         if not os.path.exists(LIVE_STATE_FILE):
             return False
-        with open(LIVE_STATE_FILE, "r", encoding="utf-8") as f:
+        with open(LIVE_STATE_FILE, "r", encoding="utf-8-sig") as f:
             snap = json.load(f)
         age = time.time() - float(snap.get("timestamp_epoch", 0))
         return 0.0 <= age <= max_age_sec
@@ -71,7 +77,7 @@ def load_whitelist_summary() -> Tuple[int, str]:
     """Reads dynamic count and sample names from whitelist.json."""
     try:
         if os.path.exists(WHITELIST_PATH):
-            with open(WHITELIST_PATH, "r", encoding="utf-8") as f:
+            with open(WHITELIST_PATH, "r", encoding="utf-8-sig") as f:
                 data = json.load(f)
             names = set(data.get("protected_processes", []))
             for cat_list in data.get("categories", {}).values():
@@ -183,9 +189,17 @@ def load_config() -> Dict[str, Any]:
     }
     if os.path.exists(CONFIG_PATH):
         try:
-            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            with open(CONFIG_PATH, "r", encoding="utf-8-sig") as f:
                 data = json.load(f)
                 default_cfg.update(data)
+        except Exception:
+            pass
+    if os.path.exists(CONFIG_LOCAL_PATH):
+        try:
+            with open(CONFIG_LOCAL_PATH, "r", encoding="utf-8-sig") as f:
+                local_data = json.load(f)
+            if isinstance(local_data, dict):
+                default_cfg.update({k: v for k, v in local_data.items() if not str(k).startswith("_")})
         except Exception:
             pass
     raw_gw = str(default_cfg.get("gateway_ip", "auto")).strip()
@@ -230,6 +244,7 @@ class CockpitState:
         self.contingency_state = "IDLE / ARMED"  # IDLE / ARMED, PRE_ALERT, TRIGGERED, CANCELLED
         self.countdown_remaining = 10
         self.dry_run = self.cfg.get("dry_run", True)
+        self.enable_os_shutdown = bool(self.cfg.get("enable_os_shutdown", False))
         
         # Office Interop
         self.word_docs: List[str] = []
@@ -268,6 +283,7 @@ class CockpitState:
                 "gateway_latency_ms": self.gateway_latency_ms,
                 "contingency_state": self.contingency_state,
                 "dry_run": self.dry_run,
+                "enable_os_shutdown": self.enable_os_shutdown,
                 "countdown_remaining": self.countdown_remaining
             }
 
@@ -377,7 +393,7 @@ def live_state_sync_worker():
     while state.running:
         try:
             if os.path.exists(LIVE_STATE_FILE):
-                with open(LIVE_STATE_FILE, "r", encoding="utf-8") as f:
+                with open(LIVE_STATE_FILE, "r", encoding="utf-8-sig") as f:
                     snap = json.load(f)
                 age = time.time() - float(snap.get("timestamp_epoch", 0))
                 now = time.perf_counter()
@@ -409,6 +425,7 @@ def live_state_sync_worker():
                         state.gateway_ip = str(snap.get("gateway_ip", state.gateway_ip))
                         state.contingency_state = str(snap.get("contingency_state", state.contingency_state))
                         state.dry_run = bool(snap.get("dry_run", state.dry_run))
+                        state.enable_os_shutdown = bool(snap.get("enable_os_shutdown", state.enable_os_shutdown))
         except Exception:
             pass
         time.sleep(0.25)
@@ -633,7 +650,12 @@ def build_bottom_right_pane() -> Panel:
     table.add_column("Value", style="bold white")
 
     # Mode & State
-    mode_str = "[bold green]DRY_RUN = True (SIMULATION SAFE)[/]" if state.dry_run else "[bold red blink]LIVE PRODUCTION SHUTDOWN[/]"
+    if state.dry_run:
+        mode_str = "[bold green]DRY_RUN = True (SIMULATION SAFE)[/]"
+    elif state.enable_os_shutdown:
+        mode_str = "[bold red blink]LIVE PRODUCTION SHUTDOWN[/]"
+    else:
+        mode_str = "[bold yellow]LIVE SAVE & END-TASK (SHUTDOWN OFF)[/]"
     state_color = "green" if state.contingency_state.startswith("IDLE") else "red"
     table.add_row("System Mode", mode_str)
     table.add_row("Orchestrator State", f"[{state_color}]{state.contingency_state}[/]")
@@ -688,7 +710,10 @@ def build_unified_layout() -> Layout:
     # Header banner
     ts_now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     header_text = Text()
-    header_text.append("⚡ BCO-CONTINGENCY 1.2 — 4-WINDOW TELEMETRY COCKPIT (AM5 WORKSTATION)  ", style="bold white on blue")
+    header_text.append(
+        f"⚡ BCO-CONTINGENCY v{BCO_VERSION} — 4-WINDOW TELEMETRY COCKPIT (AM5 WORKSTATION)  ",
+        style="bold white on blue",
+    )
     header_text.append(f"[{ts_now}]", style="bold yellow on blue")
     layout["header"].update(Panel(header_text, box=box.SQUARE, style="white on blue"))
 
@@ -806,7 +831,7 @@ def handle_hotkeys():
             try:
                 raw_cfg = {}
                 if os.path.exists(CONFIG_PATH):
-                    with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+                    with open(CONFIG_PATH, "r", encoding="utf-8-sig") as f:
                         raw_cfg = json.load(f)
                 raw_cfg["dry_run"] = state.dry_run
                 with open(CONFIG_PATH, "w", encoding="utf-8") as f:

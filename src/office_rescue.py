@@ -27,13 +27,16 @@ def get_timestamp_str() -> str:
 def rescue_word_documents(backup_dir: str, dry_run: bool = True) -> Dict[str, Any]:
     """
     Connect to running Word.Application instance via COM,
-    save unsaved active documents without UI prompt, and exit application.
+    save unsaved active documents without UI prompt (with local SaveAs2 fallback if Save() fails),
+    and exit application.
     """
+    os.makedirs(backup_dir, exist_ok=True)
     pythoncom.CoInitialize()
     result = {
         "app": "Word",
         "running": False,
         "saved_documents": [],
+        "fallback_saved": [],
         "errors": []
     }
     
@@ -77,11 +80,23 @@ def rescue_word_documents(backup_dir: str, dry_run: bool = True) -> Dict[str, An
                     else:
                         if dry_run:
                             logger.info(f"[DRY_RUN] Simulated Word Save -> {doc.FullName}")
+                            result["saved_documents"].append(doc.FullName)
                         else:
-                            doc.Save()
-                            logger.info(f"Saved existing Word document: {doc.FullName}")
-                        result["saved_documents"].append(doc.FullName)
-                        
+                            try:
+                                doc.Save()
+                                logger.info(f"Saved existing Word document: {doc.FullName}")
+                                result["saved_documents"].append(doc.FullName)
+                            except Exception as save_err:
+                                fallback_file = os.path.join(backup_dir, f"Word_Fallback_{timestamp}_{idx}.docx")
+                                logger.warning(
+                                    f"Direct Save() failed for Word '{doc_name}' ({save_err}); "
+                                    f"attempting local backup fallback SaveAs2 -> {fallback_file}"
+                                )
+                                doc.SaveAs2(fallback_file)
+                                result["saved_documents"].append(fallback_file)
+                                result["fallback_saved"].append(fallback_file)
+                                logger.info(f"Saved Word fallback backup: {fallback_file}")
+
                     if not dry_run:
                         doc.Close(SaveChanges=False)
             except Exception as doc_err:
@@ -111,13 +126,16 @@ def rescue_word_documents(backup_dir: str, dry_run: bool = True) -> Dict[str, An
 def rescue_excel_documents(backup_dir: str, dry_run: bool = True) -> Dict[str, Any]:
     """
     Connect to running Excel.Application instance via COM,
-    save unsaved active workbooks without UI prompt, and exit application.
+    save unsaved active workbooks without UI prompt (with local SaveAs fallback if Save() fails),
+    and exit application.
     """
+    os.makedirs(backup_dir, exist_ok=True)
     pythoncom.CoInitialize()
     result = {
         "app": "Excel",
         "running": False,
         "saved_documents": [],
+        "fallback_saved": [],
         "errors": []
     }
     
@@ -158,11 +176,23 @@ def rescue_excel_documents(backup_dir: str, dry_run: bool = True) -> Dict[str, A
                     else:
                         if dry_run:
                             logger.info(f"[DRY_RUN] Simulated Excel Save -> {wb.FullName}")
+                            result["saved_documents"].append(wb.FullName)
                         else:
-                            wb.Save()
-                            logger.info(f"Saved existing Excel workbook: {wb.FullName}")
-                        result["saved_documents"].append(wb.FullName)
-                        
+                            try:
+                                wb.Save()
+                                logger.info(f"Saved existing Excel workbook: {wb.FullName}")
+                                result["saved_documents"].append(wb.FullName)
+                            except Exception as save_err:
+                                fallback_file = os.path.join(backup_dir, f"Excel_Fallback_{timestamp}_{idx}.xlsx")
+                                logger.warning(
+                                    f"Direct Save() failed for Excel '{wb_name}' ({save_err}); "
+                                    f"attempting local backup fallback SaveAs -> {fallback_file}"
+                                )
+                                wb.SaveAs(fallback_file)
+                                result["saved_documents"].append(fallback_file)
+                                result["fallback_saved"].append(fallback_file)
+                                logger.info(f"Saved Excel fallback backup: {fallback_file}")
+
                     if not dry_run:
                         wb.Close(SaveChanges=False)
             except Exception as wb_err:
@@ -191,14 +221,16 @@ def rescue_excel_documents(backup_dir: str, dry_run: bool = True) -> Dict[str, A
 def rescue_powerpoint_documents(backup_dir: str, dry_run: bool = True) -> Dict[str, Any]:
     """
     Connect to running PowerPoint.Application instance via COM,
-    save unsaved active presentations without UI prompt to PPT_Rescue_YYYYMMDD_HHMMSS_{idx}.pptx,
-    and exit application if dry_run is False.
+    save unsaved active presentations without UI prompt to PPT_Rescue_YYYYMMDD_HHMMSS_{idx}.pptx
+    (with local SaveAs fallback if Save() fails), and exit application if dry_run is False.
     """
+    os.makedirs(backup_dir, exist_ok=True)
     pythoncom.CoInitialize()
     result = {
         "app": "PowerPoint",
         "running": False,
         "saved_documents": [],
+        "fallback_saved": [],
         "errors": []
     }
     
@@ -240,11 +272,23 @@ def rescue_powerpoint_documents(backup_dir: str, dry_run: bool = True) -> Dict[s
                     else:
                         if dry_run:
                             logger.info(f"[DRY_RUN] Simulated PowerPoint Save -> {pres.FullName}")
+                            result["saved_documents"].append(pres.FullName)
                         else:
-                            pres.Save()
-                            logger.info(f"Saved existing PowerPoint presentation: {pres.FullName}")
-                        result["saved_documents"].append(pres.FullName)
-                        
+                            try:
+                                pres.Save()
+                                logger.info(f"Saved existing PowerPoint presentation: {pres.FullName}")
+                                result["saved_documents"].append(pres.FullName)
+                            except Exception as save_err:
+                                fallback_file = os.path.join(backup_dir, f"PPT_Fallback_{timestamp}_{idx}.pptx")
+                                logger.warning(
+                                    f"Direct Save() failed for PowerPoint '{pres_name}' ({save_err}); "
+                                    f"attempting local backup fallback SaveAs -> {fallback_file}"
+                                )
+                                pres.SaveAs(fallback_file)
+                                result["saved_documents"].append(fallback_file)
+                                result["fallback_saved"].append(fallback_file)
+                                logger.info(f"Saved PowerPoint fallback backup: {fallback_file}")
+
                     if not dry_run:
                         pres.Close()
             except Exception as pres_err:

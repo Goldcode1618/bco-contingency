@@ -1,0 +1,10 @@
+{
+  "name": "Blackout Contingency Orchestrator (BCO)",
+  "version": "1.0.0",
+  "edition": "AM5 Sovereign",
+  "release_date": "2026-11-28",
+  "target_host": "GOLDENRATIO1618",
+  "hardware_node": "ESP32-C3 Sentry (UDP 50505)",
+  "status": "PRODUCTION_READY",
+  "log_dir": "C:\\Contingency_Backup\\Logs"
+}
