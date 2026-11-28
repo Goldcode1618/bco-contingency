@@ -24,11 +24,11 @@ def get_timestamp_str() -> str:
     return datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
 
 
-def rescue_word_documents(backup_dir: str, dry_run: bool = True) -> Dict[str, Any]:
+def rescue_word_documents(backup_dir: str, dry_run: bool = True, close_apps: bool = True) -> Dict[str, Any]:
     """
     Connect to running Word.Application instance via COM,
     save unsaved active documents without UI prompt (with local SaveAs2 fallback if Save() fails),
-    and exit application.
+    and optionally exit application.
     """
     os.makedirs(backup_dir, exist_ok=True)
     pythoncom.CoInitialize()
@@ -97,16 +97,18 @@ def rescue_word_documents(backup_dir: str, dry_run: bool = True) -> Dict[str, An
                                 result["fallback_saved"].append(fallback_file)
                                 logger.info(f"Saved Word fallback backup: {fallback_file}")
 
-                    if not dry_run:
+                    if not dry_run and close_apps:
                         doc.Close(SaveChanges=False)
             except Exception as doc_err:
                 err_msg = f"Error processing Word doc #{idx}: {doc_err}"
                 logger.error(err_msg)
                 result["errors"].append(err_msg)
                 
-        if not dry_run:
+        if not dry_run and close_apps:
             logger.info("Executing Word.Application Quit().")
             word_app.Quit(SaveChanges=False)
+        elif not dry_run:
+            logger.info("Pre-sleep save mode: keeping Word open.")
         else:
             logger.info("[DRY_RUN] Word.Application Quit() skipped for non-intrusive simulation.")
             
@@ -123,11 +125,11 @@ def rescue_word_documents(backup_dir: str, dry_run: bool = True) -> Dict[str, An
     return result
 
 
-def rescue_excel_documents(backup_dir: str, dry_run: bool = True) -> Dict[str, Any]:
+def rescue_excel_documents(backup_dir: str, dry_run: bool = True, close_apps: bool = True) -> Dict[str, Any]:
     """
     Connect to running Excel.Application instance via COM,
     save unsaved active workbooks without UI prompt (with local SaveAs fallback if Save() fails),
-    and exit application.
+    and optionally exit application.
     """
     os.makedirs(backup_dir, exist_ok=True)
     pythoncom.CoInitialize()
@@ -193,16 +195,18 @@ def rescue_excel_documents(backup_dir: str, dry_run: bool = True) -> Dict[str, A
                                 result["fallback_saved"].append(fallback_file)
                                 logger.info(f"Saved Excel fallback backup: {fallback_file}")
 
-                    if not dry_run:
+                    if not dry_run and close_apps:
                         wb.Close(SaveChanges=False)
             except Exception as wb_err:
                 err_msg = f"Error processing Excel WB #{idx}: {wb_err}"
                 logger.error(err_msg)
                 result["errors"].append(err_msg)
                 
-        if not dry_run:
+        if not dry_run and close_apps:
             logger.info("Executing Excel.Application Quit().")
             excel_app.Quit()
+        elif not dry_run:
+            logger.info("Pre-sleep save mode: keeping Excel open.")
         else:
             logger.info("[DRY_RUN] Excel.Application Quit() skipped for non-intrusive simulation.")
             
@@ -218,11 +222,11 @@ def rescue_excel_documents(backup_dir: str, dry_run: bool = True) -> Dict[str, A
     return result
 
 
-def rescue_powerpoint_documents(backup_dir: str, dry_run: bool = True) -> Dict[str, Any]:
+def rescue_powerpoint_documents(backup_dir: str, dry_run: bool = True, close_apps: bool = True) -> Dict[str, Any]:
     """
     Connect to running PowerPoint.Application instance via COM,
     save unsaved active presentations without UI prompt to PPT_Rescue_YYYYMMDD_HHMMSS_{idx}.pptx
-    (with local SaveAs fallback if Save() fails), and exit application if dry_run is False.
+    (with local SaveAs fallback if Save() fails), and optionally exit application if dry_run is False.
     """
     os.makedirs(backup_dir, exist_ok=True)
     pythoncom.CoInitialize()
@@ -289,16 +293,18 @@ def rescue_powerpoint_documents(backup_dir: str, dry_run: bool = True) -> Dict[s
                                 result["fallback_saved"].append(fallback_file)
                                 logger.info(f"Saved PowerPoint fallback backup: {fallback_file}")
 
-                    if not dry_run:
+                    if not dry_run and close_apps:
                         pres.Close()
             except Exception as pres_err:
                 err_msg = f"Error processing PowerPoint pres #{idx}: {pres_err}"
                 logger.error(err_msg)
                 result["errors"].append(err_msg)
                 
-        if not dry_run:
+        if not dry_run and close_apps:
             logger.info("Executing PowerPoint.Application Quit().")
             ppt_app.Quit()
+        elif not dry_run:
+            logger.info("Pre-sleep save mode: keeping PowerPoint open.")
         else:
             logger.info("[DRY_RUN] PowerPoint.Application Quit() skipped for non-intrusive simulation.")
             
@@ -314,7 +320,11 @@ def rescue_powerpoint_documents(backup_dir: str, dry_run: bool = True) -> Dict[s
     return result
 
 
-def execute_office_rescue(backup_dir: str = r"C:\Contingency_Backup", dry_run: bool = True) -> Dict[str, Any]:
+def execute_office_rescue(
+    backup_dir: str = r"C:\Contingency_Backup",
+    dry_run: bool = True,
+    close_apps: bool = True,
+) -> Dict[str, Any]:
     """
     Master entrypoint to rescue all active Office documents (Word, Excel, PowerPoint).
     Ensures backup directory exists and returns aggregated audit dictionary.
@@ -322,11 +332,11 @@ def execute_office_rescue(backup_dir: str = r"C:\Contingency_Backup", dry_run: b
     if not os.path.exists(backup_dir):
         os.makedirs(backup_dir, exist_ok=True)
         
-    logger.info(f"Starting Office Rescue procedure (Target Dir: {backup_dir}, DryRun: {dry_run})")
+    logger.info(f"Starting Office Rescue procedure (Target Dir: {backup_dir}, DryRun: {dry_run}, CloseApps: {close_apps})")
     
-    word_res = rescue_word_documents(backup_dir=backup_dir, dry_run=dry_run)
-    excel_res = rescue_excel_documents(backup_dir=backup_dir, dry_run=dry_run)
-    ppt_res = rescue_powerpoint_documents(backup_dir=backup_dir, dry_run=dry_run)
+    word_res = rescue_word_documents(backup_dir=backup_dir, dry_run=dry_run, close_apps=close_apps)
+    excel_res = rescue_excel_documents(backup_dir=backup_dir, dry_run=dry_run, close_apps=close_apps)
+    ppt_res = rescue_powerpoint_documents(backup_dir=backup_dir, dry_run=dry_run, close_apps=close_apps)
     
     total_saved = len(word_res["saved_documents"]) + len(excel_res["saved_documents"]) + len(ppt_res["saved_documents"])
     total_errors = len(word_res["errors"]) + len(excel_res["errors"]) + len(ppt_res["errors"])
@@ -334,6 +344,7 @@ def execute_office_rescue(backup_dir: str = r"C:\Contingency_Backup", dry_run: b
     summary = {
         "status": "COMPLETED",
         "dry_run": dry_run,
+        "close_apps": close_apps,
         "backup_directory": backup_dir,
         "total_documents_saved": total_saved,
         "total_errors": total_errors,

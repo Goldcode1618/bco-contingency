@@ -16,7 +16,7 @@ from typing import Dict, Any, List, Optional
 try:
     from version import BCO_VERSION
 except ImportError:
-    BCO_VERSION = "1.0.0"
+    BCO_VERSION = "1.1.0"
 
 DEFAULT_LOG_MAX_BYTES = 5 * 1024 * 1024
 
@@ -186,6 +186,8 @@ def summarize_history(
         "total_manual_starts": counts_by_type.get("DAEMON_STARTED_MANUAL", 0),
         "total_rearms": counts_by_type.get("SENTRY_REARMED", 0),
         "total_manual_os_shutdowns": counts_by_type.get("MANUAL_OS_SHUTDOWN_DETECTED", 0),
+        "total_sleep_suspends": counts_by_type.get("SYSTEM_SLEEP_SUSPEND", 0),
+        "total_sleep_resumes": counts_by_type.get("SYSTEM_SLEEP_RESUME", 0),
         "total_triggers": counts_by_type.get("BCO_PROTOCOL_TRIGGERED", 0),
         "total_real_shutdowns": total_real_shutdowns,
         "total_auto_cancelled_recoveries": total_auto_cancelled,

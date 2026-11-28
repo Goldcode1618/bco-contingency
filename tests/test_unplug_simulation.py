@@ -1159,15 +1159,15 @@ class TestCountdownFlickerRecoveryAndAutostart:
     def test_bco_v1_metadata_files_and_root_vbs_forwarder(self):
         from src.version import BCO_VERSION
 
-        assert BCO_VERSION == "1.0.0"
+        assert BCO_VERSION == "1.1.0"
         repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         ver_json = json.load(open(os.path.join(repo_root, "BCO_VERSION.json"), "r", encoding="utf-8-sig"))
-        assert ver_json["version"] == "1.0.0"
+        assert ver_json["version"] == "1.1.0"
         assert ver_json["status"] == "PRODUCTION_READY"
 
         for doc_name in ("README.md", "CHANGELOG.md", "CITATION.cff", ".zenodo.json"):
             content = open(os.path.join(repo_root, doc_name), "r", encoding="utf-8-sig").read()
-            assert "1.0.0" in content, f"{doc_name} missing 1.0.0"
+            assert "1.1.0" in content, f"{doc_name} missing 1.1.0"
 
         root_vbs = open(os.path.join(repo_root, "run_bco_silent.vbs"), "r", encoding="utf-8-sig").read()
         assert "Option Explicit" in root_vbs
@@ -1200,16 +1200,16 @@ class TestCountdownFlickerRecoveryAndAutostart:
 
         jsonl_entries = [json.loads(ln) for ln in open(log_dir / "bco_history.jsonl", "r", encoding="utf-8") if ln.strip()]
         assert len(jsonl_entries) == 3
-        assert all(e["bco_version"] == "1.0.0" for e in jsonl_entries)
+        assert all(e["bco_version"] == "1.1.0" for e in jsonl_entries)
 
         history_text = (log_dir / "bco_history.log").read_text(encoding="utf-8")
-        assert "[v1.0.0]" in history_text
+        assert "[v1.1.0]" in history_text
 
         auditor = AuditLogger(log_dir=str(log_dir), dry_run=False)
         auditor.record_event("PHASE_1_GUI", "TEST_EVENT", {"ok": True})
         report_path = auditor.save_report()
         audit_data = json.load(open(report_path, "r", encoding="utf-8-sig"))
-        assert audit_data["bco_version"] == "1.0.0"
+        assert audit_data["bco_version"] == "1.1.0"
 
         # Test size-based rotation into archive/
         oversized = log_dir / "oversized_sample.log"
@@ -1240,7 +1240,7 @@ class TestCountdownFlickerRecoveryAndAutostart:
         assert cli_payload["total_real_shutdowns"] == 1
         md_file = log_dir / "BCO_History_Summary.md"
         assert md_file.exists()
-        assert "BCO v1.0.0" in md_file.read_text(encoding="utf-8")
+        assert "BCO v1.1.0" in md_file.read_text(encoding="utf-8")
 
     def test_local_config_overlay_overrides_safe_public_defaults(self, tmp_path):
         # 1. Without local override -> stays safe default
@@ -1296,6 +1296,216 @@ class TestCountdownFlickerRecoveryAndAutostart:
         assert os.path.exists(example_path)
         example_cfg = json.load(open(example_path, "r", encoding="utf-8-sig"))
         assert example_cfg["enable_os_shutdown"] is False
+
+
+class TestSleepResumeProtection:
+    def test_suspend_runs_non_destructive_office_save_and_suppresses_triggers(self, tmp_path):
+        daemon = _make_isolated_daemon(
+            tmp_path,
+            extra_cfg={"dry_run": False, "enable_os_shutdown": True, "pre_sleep_office_save": True},
+        )
+        daemon.contingency_state = "IDLE / ARMED"
+
+        with patch(
+            "src.bco_daemon.execute_office_rescue",
+            return_value={"status": "COMPLETED", "total_documents_saved": 2, "total_errors": 0},
+        ) as mock_rescue:
+            res = daemon._handle_system_suspend("WM_POWERBROADCAST:PBT_APMSUSPEND")
+
+        mock_rescue.assert_called_once_with(
+            backup_dir=daemon.backup_dir,
+            dry_run=False,
+            close_apps=False,
+        )
+        assert res["skipped"] is False
+        assert res["pre_sleep_docs_saved"] == 2
+        assert res["timed_out"] is False
+        assert daemon.system_suspended is True
+        assert daemon.contingency_state == "SLEEP_SUSPENDED"
+        assert daemon.should_skip_timeout_evaluation(time.perf_counter()) is True
+
+        events = [
+            json.loads(line)
+            for line in open(daemon.history_jsonl_path, "r", encoding="utf-8")
+            if line.strip()
+        ]
+        suspend_events = [e for e in events if e["event_type"] == "SYSTEM_SLEEP_SUSPEND"]
+        assert len(suspend_events) == 1
+        assert suspend_events[0]["details"]["pre_sleep_docs_saved"] == 2
+
+    def test_resume_sets_grace_window_deduplicates_events_and_cancels_false_verify(self, tmp_path):
+        daemon = _make_isolated_daemon(
+            tmp_path,
+            extra_cfg={"resume_grace_seconds": 30.0, "pre_sleep_office_save": False},
+        )
+        daemon._handle_system_suspend("WM_POWERBROADCAST:PBT_APMSUSPEND")
+
+        first = daemon._handle_system_resume("WM_POWERBROADCAST:PBT_APMRESUMEAUTOMATIC")
+        second = daemon._handle_system_resume("WM_POWERBROADCAST:PBT_APMRESUMESUSPEND")
+        assert first is True
+        assert second is False
+
+        assert daemon.system_suspended is False
+        assert daemon.contingency_state == "POST_RESUME_GRACE"
+        assert daemon.should_skip_timeout_evaluation(time.perf_counter()) is True
+
+        snap = daemon.build_live_snapshot()
+        assert snap["in_resume_grace"] is True
+        assert snap["resume_grace_remaining_sec"] > 0.0
+        assert snap["last_resume_wib"]
+
+        ok, reason = daemon.verify_before_trigger("PATH_B_TOTAL_POWER_LOSS")
+        assert ok is False
+        assert reason == "SLEEP_OR_RESUME_GRACE_ACTIVE"
+
+        events = [
+            json.loads(line)
+            for line in open(daemon.history_jsonl_path, "r", encoding="utf-8")
+            if line.strip()
+        ]
+        resume_events = [e for e in events if e["event_type"] == "SYSTEM_SLEEP_RESUME"]
+        assert len(resume_events) == 1
+
+    def test_post_resume_early_rearms_after_healthy_heartbeats_and_allows_subsequent_mains_fail(self, tmp_path):
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        probe.bind(("127.0.0.1", 0))
+        free_port = probe.getsockname()[1]
+        probe.close()
+
+        daemon = _make_isolated_daemon(
+            tmp_path,
+            extra_cfg={
+                "udp_port": free_port,
+                "resume_grace_seconds": 30.0,
+                "countdown_recovery_heartbeats_required": 3,
+                "pre_sleep_office_save": False,
+            },
+        )
+        daemon._handle_system_suspend("WM_POWERBROADCAST:PBT_APMSUSPEND")
+        daemon._handle_system_resume("WM_POWERBROADCAST:PBT_APMRESUMEAUTOMATIC")
+        assert daemon.contingency_state == "POST_RESUME_GRACE"
+
+        daemon.running = True
+        listener = threading.Thread(target=daemon._udp_listener_worker, daemon=True)
+        listener.start()
+        try:
+            time.sleep(0.2)
+            sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                for seq in range(1, 4):
+                    pkt = json.dumps({"seq": seq, "v_sense": 2.91, "grid_state": 1, "status": "HEALTHY"}).encode("utf-8")
+                    sender.sendto(pkt, ("127.0.0.1", free_port))
+                    time.sleep(0.05)
+
+                deadline = time.perf_counter() + 2.0
+                while time.perf_counter() < deadline and daemon.contingency_state != "IDLE / ARMED":
+                    time.sleep(0.05)
+
+                assert daemon.contingency_state == "IDLE / ARMED"
+                assert daemon.resume_grace_until == 0.0
+                assert daemon.first_heartbeat_received is True
+
+                # Past the 2s immediate-resume guard, a genuine MAINS_FAIL must queue Path A immediately
+                daemon._last_resume_handled_perf = time.perf_counter() - 5.0
+                fail_pkt = json.dumps({"seq": 4, "v_sense": 0.4, "grid_state": 0, "status": "MAINS_FAIL"}).encode("utf-8")
+                sender.sendto(fail_pkt, ("127.0.0.1", free_port))
+
+                deadline = time.perf_counter() + 2.0
+                while time.perf_counter() < deadline and daemon._pending_fast_path_reason is None:
+                    time.sleep(0.05)
+
+                assert daemon._pending_fast_path_reason == "FAST_PATH_MAINS_FAIL_PACKET"
+            finally:
+                sender.close()
+        finally:
+            daemon.running = False
+            listener.join(timeout=2.0)
+
+    def test_clock_jump_detector_handles_missed_wm_powerbroadcast(self, tmp_path):
+        daemon = _make_isolated_daemon(
+            tmp_path,
+            extra_cfg={
+                "auto_scan_on_startup": False,
+                "resume_grace_seconds": 30.0,
+                "sleep_clock_jump_threshold_seconds": 5.0,
+                "pre_sleep_office_save": False,
+            },
+        )
+        assert daemon.detect_sleep_clock_jump(10.0, 10.05, 1000.0, 1000.05) is None
+        assert daemon.detect_sleep_clock_jump(10.0, 22.0, 1000.0, 1000.05) == 12.0
+        assert daemon.detect_sleep_clock_jump(10.0, 10.05, 1000.0, 1045.0) == 45.0
+
+        ticks = {"n": 0}
+
+        def fake_jump(prev_p, now_p, prev_e, now_e):
+            ticks["n"] += 1
+            if ticks["n"] == 1:
+                return 15.0
+            if ticks["n"] >= 3:
+                daemon.running = False
+            return None
+
+        daemon.detect_sleep_clock_jump = fake_jump
+        daemon.trigger_mitigation_pipeline = MagicMock()
+
+        with patch.object(daemon, "_should_start_tray", return_value=False), \
+             patch.object(daemon, "_udp_listener_worker", return_value=None), \
+             patch.object(daemon, "_gateway_watcher_worker", return_value=None), \
+             patch("src.bco_daemon.verify_host_authorization", return_value=(True, "TEST_OK")):
+            daemon.run_daemon()
+
+        daemon.trigger_mitigation_pipeline.assert_not_called()
+        assert daemon.last_sleep_duration_sec == 15.0
+        events = [
+            json.loads(line)
+            for line in open(daemon.history_jsonl_path, "r", encoding="utf-8")
+            if line.strip()
+        ]
+        jump_events = [
+            e for e in events
+            if e["event_type"] == "SYSTEM_SLEEP_RESUME" and e["details"].get("source") == "CLOCK_JUMP_DETECTED"
+        ]
+        assert len(jump_events) == 1
+
+    def test_resume_grace_expiry_restores_blackout_protection(self, tmp_path):
+        daemon = _make_isolated_daemon(
+            tmp_path,
+            extra_cfg={"resume_grace_seconds": 30.0, "require_heartbeat_to_arm": True, "pre_sleep_office_save": False},
+        )
+        daemon.first_heartbeat_received = True
+        daemon._handle_system_resume("WM_POWERBROADCAST:PBT_APMRESUMEAUTOMATIC")
+        now = time.perf_counter()
+        assert daemon.should_skip_timeout_evaluation(now) is True
+
+        # Fast-forward past grace expiry
+        daemon.resume_grace_until = now - 1.0
+        assert daemon.should_skip_timeout_evaluation(now) is False
+
+    def test_history_summary_includes_sleep_suspend_and_resume_counts(self, tmp_path):
+        import subprocess
+        import sys
+        from src.audit_logger import append_history_event, summarize_history
+
+        log_dir = tmp_path / "Logs"
+        append_history_event(str(log_dir), "SYSTEM_SLEEP_SUSPEND", "Entering S3", {"pre_sleep_docs_saved": 1})
+        append_history_event(str(log_dir), "SYSTEM_SLEEP_RESUME", "Resumed from S3", {"sleep_duration_sec": 60.0})
+
+        summary = summarize_history(str(log_dir), recent_limit=5)
+        assert summary["total_sleep_suspends"] == 1
+        assert summary["total_sleep_resumes"] == 1
+
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        cli_path = os.path.join(repo_root, "scripts", "bco_history_report.py")
+        res = subprocess.run(
+            [sys.executable, cli_path, "--log-dir", str(log_dir), "--json"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        payload = json.loads(res.stdout)
+        assert payload["total_sleep_suspends"] == 1
+        assert payload["total_sleep_resumes"] == 1
+
 
 
 

@@ -17,7 +17,7 @@ from typing import Callable, Dict, Any, Optional
 try:
     from version import BCO_VERSION
 except ImportError:
-    BCO_VERSION = "1.0.0"
+    BCO_VERSION = "1.1.0"
 
 logger = logging.getLogger("BCO.Tray")
 
@@ -46,6 +46,10 @@ CMD_OPEN_HISTORY = 2004
 CMD_OPEN_LOG_FOLDER = 2005
 WM_QUERYENDSESSION = getattr(win32con, "WM_QUERYENDSESSION", 0x0011) if win32con else 0x0011
 WM_ENDSESSION = getattr(win32con, "WM_ENDSESSION", 0x0016) if win32con else 0x0016
+WM_POWERBROADCAST = getattr(win32con, "WM_POWERBROADCAST", 0x0218) if win32con else 0x0218
+PBT_APMSUSPEND = getattr(win32con, "PBT_APMSUSPEND", 0x0004) if win32con else 0x0004
+PBT_APMRESUMESUSPEND = getattr(win32con, "PBT_APMRESUMESUSPEND", 0x0007) if win32con else 0x0007
+PBT_APMRESUMEAUTOMATIC = getattr(win32con, "PBT_APMRESUMEAUTOMATIC", 0x0012) if win32con else 0x0012
 
 STATE_COLORS = {
     "STANDBY": ("#2980b9", "#ecf0f1"),    # Blue: Waiting for ESP32
@@ -69,7 +73,9 @@ def resolve_tray_state_key(snapshot: Dict[str, Any]) -> str:
     cstate = str(snapshot.get("contingency_state", "")).upper()
     if any(k in cstate for k in ("PRE_ALERT", "EXECUTING", "SHUTDOWN", "COUNTDOWN")):
         return "ALERT"
-    if any(k in cstate for k in ("VERIFY", "COOLDOWN", "DISCONNECTED", "DEGRADED")):
+    if "SLEEP" in cstate:
+        return "STANDBY"
+    if any(k in cstate for k in ("VERIFY", "COOLDOWN", "DISCONNECTED", "DEGRADED", "RESUME")):
         return "VERIFYING"
     if snapshot.get("sentry_connected"):
         return "ARMED"
@@ -89,13 +95,17 @@ def build_tray_tooltip(snapshot: Dict[str, Any]) -> str:
     ram = health.get("ram_percent", 0.0)
     gw_str = "OK" if snapshot.get("gateway_online", True) else "DOWN"
     mode_str = "DRY" if snapshot.get("dry_run", True) else "LIVE"
+    cstate = str(snapshot.get("contingency_state", "WAITING")).upper()
 
-    if snapshot.get("sentry_connected"):
+    if "SLEEP" in cstate:
+        sentry_line = "Mode Sleep (S3)"
+    elif "RESUME" in cstate:
+        sentry_line = "Bangun Sleep..."
+    elif snapshot.get("sentry_connected"):
         v_sense = float(snapshot.get("v_sense", 0.0))
         rssi = int(snapshot.get("rssi", -99))
         sentry_line = f"ESP32 {v_sense:.2f}V {rssi}dBm"
     else:
-        cstate = str(snapshot.get("contingency_state", "WAITING")).upper()
         if "VERIFY" in cstate:
             sentry_line = "Cek Diskonek..."
         elif "COOLDOWN" in cstate:
@@ -167,6 +177,8 @@ class SystemTrayIndicator:
         icon_dir: str,
         history_file_path: Optional[str] = None,
         on_os_shutdown: Optional[Callable[[str], None]] = None,
+        on_power_suspend: Optional[Callable[[str], None]] = None,
+        on_power_resume: Optional[Callable[[str], None]] = None,
     ):
         self.get_snapshot_fn = get_snapshot_fn
         self.on_stop_request = on_stop_request
@@ -174,6 +186,8 @@ class SystemTrayIndicator:
         self.icon_dir = icon_dir
         self.history_file_path = history_file_path or os.path.join(os.path.dirname(log_file_path), "bco_history.log")
         self.on_os_shutdown = on_os_shutdown
+        self.on_power_suspend = on_power_suspend
+        self.on_power_resume = on_power_resume
         self._os_shutdown_notified = False
 
         self._thread: Optional[threading.Thread] = None
@@ -449,6 +463,28 @@ class SystemTrayIndicator:
 
         if msg == WM_QUERYENDSESSION:
             self._handle_os_shutdown_event("WM_QUERYENDSESSION")
+            return 1
+
+        if msg == WM_POWERBROADCAST:
+            if wparam == PBT_APMSUSPEND:
+                if self.on_power_suspend:
+                    try:
+                        self.on_power_suspend("WM_POWERBROADCAST:PBT_APMSUSPEND")
+                    except Exception as exc:
+                        logger.debug(f"Power suspend callback failed: {exc}")
+                return 1
+            if wparam in (PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND):
+                src = (
+                    "WM_POWERBROADCAST:PBT_APMRESUMEAUTOMATIC"
+                    if wparam == PBT_APMRESUMEAUTOMATIC
+                    else "WM_POWERBROADCAST:PBT_APMRESUMESUSPEND"
+                )
+                if self.on_power_resume:
+                    try:
+                        self.on_power_resume(src)
+                    except Exception as exc:
+                        logger.debug(f"Power resume callback failed: {exc}")
+                return 1
             return 1
 
         if msg == WM_ENDSESSION:

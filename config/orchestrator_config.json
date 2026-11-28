@@ -27,6 +27,9 @@
   "auto_cancel_countdown_on_recovery": true,
   "redact_browser_window_titles": true,
   "history_log_max_bytes": 5242880,
+  "resume_grace_seconds": 30.0,
+  "sleep_clock_jump_threshold_seconds": 5.0,
+  "pre_sleep_office_save": true,
   "enable_tray_icon": true,
   "backup_dir": "C:\\Contingency_Backup"
 }

@@ -265,3 +265,46 @@ class TestOfficeRescueMock:
         assert "PPT_Fallback_" in res_p["fallback_saved"][0]
         assert len(res_p["errors"]) == 0
         p_pres.SaveAs.assert_called_once()
+
+    @patch("win32com.client.GetObject")
+    def test_execute_office_rescue_pre_sleep_saves_without_closing_apps(self, mock_get_obj, temp_backup_dir):
+        """Pre-sleep mode (dry_run=False, close_apps=False) must save Word/Excel/PPT without closing documents or apps."""
+        w_app = MagicMock()
+        w_doc = MagicMock(Name="Paper.docx", Saved=False, Path=r"C:\Docs", FullName=r"C:\Docs\Paper.docx")
+        w_app.Documents.Count = 1
+        w_app.Documents.Item.return_value = w_doc
+
+        e_app = MagicMock()
+        e_wb = MagicMock(Name="Data.xlsx", Saved=False, Path=r"C:\Docs", FullName=r"C:\Docs\Data.xlsx")
+        e_app.Workbooks.Count = 1
+        e_app.Workbooks.Item.return_value = e_wb
+
+        p_app = MagicMock()
+        p_pres = MagicMock(Name="Deck.pptx", Saved=False, Path=r"C:\Docs", FullName=r"C:\Docs\Deck.pptx")
+        p_app.Presentations.Count = 1
+        p_app.Presentations.Item.return_value = p_pres
+
+        mapping = {
+            "Word.Application": w_app,
+            "Excel.Application": e_app,
+            "PowerPoint.Application": p_app,
+        }
+        mock_get_obj.side_effect = lambda Class=None, **kwargs: mapping[Class]
+
+        summary = execute_office_rescue(backup_dir=temp_backup_dir, dry_run=False, close_apps=False)
+        assert summary["status"] == "COMPLETED"
+        assert summary["close_apps"] is False
+        assert summary["total_documents_saved"] == 3
+        assert summary["total_errors"] == 0
+
+        w_doc.Save.assert_called_once()
+        w_doc.Close.assert_not_called()
+        w_app.Quit.assert_not_called()
+
+        e_wb.Save.assert_called_once()
+        e_wb.Close.assert_not_called()
+        e_app.Quit.assert_not_called()
+
+        p_pres.Save.assert_called_once()
+        p_pres.Close.assert_not_called()
+        p_app.Quit.assert_not_called()

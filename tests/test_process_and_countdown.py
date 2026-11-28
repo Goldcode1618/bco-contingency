@@ -423,8 +423,47 @@ class TestCountdownDynamicFormatting:
     def test_tray_format_mode_label_and_v1_version_branding(self):
         from src.tray_indicator import format_mode_label, BCO_VERSION
 
-        assert BCO_VERSION == "1.0.0"
+        assert BCO_VERSION == "1.1.0"
         assert "DRY-RUN" in format_mode_label({"dry_run": True, "enable_os_shutdown": False})
         assert "Shutdown OFF" in format_mode_label({"dry_run": False, "enable_os_shutdown": False})
         assert "Full Shutdown Aktif" in format_mode_label({"dry_run": False, "enable_os_shutdown": True})
+
+    def test_tray_wm_powerbroadcast_suspend_and_resume_callbacks_and_tooltip(self, tmp_path):
+        from src.tray_indicator import (
+            SystemTrayIndicator,
+            WM_POWERBROADCAST,
+            PBT_APMSUSPEND,
+            PBT_APMRESUMEAUTOMATIC,
+            PBT_APMRESUMESUSPEND,
+            resolve_tray_state_key,
+            build_tray_tooltip,
+        )
+
+        suspends = []
+        resumes = []
+        tray = SystemTrayIndicator(
+            get_snapshot_fn=lambda: {},
+            on_stop_request=lambda: None,
+            log_file_path=str(tmp_path / "bco_daemon.log"),
+            icon_dir=str(tmp_path / "icons"),
+            history_file_path=str(tmp_path / "bco_history.log"),
+            on_power_suspend=lambda src: suspends.append(src),
+            on_power_resume=lambda src: resumes.append(src),
+        )
+        assert tray._wnd_proc(1234, WM_POWERBROADCAST, PBT_APMSUSPEND, 0) == 1
+        assert tray._wnd_proc(1234, WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC, 0) == 1
+        assert tray._wnd_proc(1234, WM_POWERBROADCAST, PBT_APMRESUMESUSPEND, 0) == 1
+        assert suspends == ["WM_POWERBROADCAST:PBT_APMSUSPEND"]
+        assert resumes == [
+            "WM_POWERBROADCAST:PBT_APMRESUMEAUTOMATIC",
+            "WM_POWERBROADCAST:PBT_APMRESUMESUSPEND",
+        ]
+
+        sleep_snap = {"contingency_state": "SLEEP_SUSPENDED", "sentry_connected": True, "dry_run": False}
+        assert resolve_tray_state_key(sleep_snap) == "STANDBY"
+        assert "Mode Sleep (S3)" in build_tray_tooltip(sleep_snap)
+
+        resume_snap = {"contingency_state": "POST_RESUME_GRACE (1/3)", "sentry_connected": False, "dry_run": False}
+        assert resolve_tray_state_key(resume_snap) == "VERIFYING"
+        assert "Bangun Sleep..." in build_tray_tooltip(resume_snap)
 

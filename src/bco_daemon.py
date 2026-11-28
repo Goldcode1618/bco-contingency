@@ -28,7 +28,7 @@ CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
 if CURRENT_DIR not in sys.path:
     sys.path.insert(0, CURRENT_DIR)
 
-from audit_logger import AuditLogger, append_history_event
+from audit_logger import AuditLogger, append_history_event, get_wib_timestamp_str
 from office_rescue import execute_office_rescue
 from process_manager import mitigate_processes, capture_important_apps_snapshot
 from gui_countdown import run_countdown_modal
@@ -38,7 +38,7 @@ from tray_indicator import SystemTrayIndicator
 try:
     from version import BCO_VERSION, BCO_DISPLAY_NAME
 except ImportError:
-    BCO_VERSION = "1.0.0"
+    BCO_VERSION = "1.1.0"
     BCO_DISPLAY_NAME = f"BCO v{BCO_VERSION} (AM5 Sovereign)"
 
 logger = logging.getLogger("BCO.Daemon")
@@ -719,6 +719,11 @@ class MasterDaemon:
         self.history_log_max_bytes = max(
             0, int(self.config.get("history_log_max_bytes", 5 * 1024 * 1024))
         )
+        self.resume_grace_sec = max(0.0, float(self.config.get("resume_grace_seconds", 30.0)))
+        self.sleep_clock_jump_threshold_sec = max(
+            1.0, float(self.config.get("sleep_clock_jump_threshold_seconds", 5.0))
+        )
+        self.pre_sleep_office_save = bool(self.config.get("pre_sleep_office_save", True))
         self.auto_rearm_on_non_shutdown = bool(self.config.get("auto_rearm_on_non_shutdown", False))
         self.auto_reset_cooldown_on_stable_heartbeat = bool(
             self.config.get("auto_reset_cooldown_on_stable_heartbeat", True)
@@ -737,6 +742,14 @@ class MasterDaemon:
         self.last_heartbeat_time = self.start_time
         self.abort_cooldown_until = 0.0
         self.verify_backoff_until = 0.0
+        self.system_suspended: bool = False
+        self.suspend_started_epoch: float = 0.0
+        self.suspend_started_perf: float = 0.0
+        self.resume_grace_until: float = 0.0
+        self.last_resume_wib: str = ""
+        self.last_sleep_duration_sec: float = 0.0
+        self._last_resume_handled_perf: float = -999.0
+        self._post_resume_healthy_streak: int = 0
         self.first_heartbeat_received = False
         self.gateway_online = True
         self.contingency_triggered = False
@@ -822,6 +835,149 @@ class MasterDaemon:
         self._wakeup_event.set()
         self._write_live_state()
 
+    def _flush_log_handlers(self) -> None:
+        """Flushes managed BCO and root logging handlers to disk cleanly."""
+        for lg_name in ("BCO", ""):
+            for h in list(logging.getLogger(lg_name).handlers):
+                try:
+                    h.flush()
+                except Exception:
+                    pass
+
+    def detect_sleep_clock_jump(
+        self,
+        prev_perf: float,
+        now_perf: float,
+        prev_epoch: float,
+        now_epoch: float,
+    ) -> Optional[float]:
+        """Detects a sudden monotonic or wall-clock jump indicative of S3/hibernate sleep resume."""
+        max_delta = max(max(0.0, now_perf - prev_perf), max(0.0, now_epoch - prev_epoch))
+        if max_delta >= self.sleep_clock_jump_threshold_sec:
+            return round(max_delta, 2)
+        return None
+
+    def _handle_system_suspend(self, source: str = "WM_POWERBROADCAST:PBT_APMSUSPEND") -> Dict[str, Any]:
+        """Handles Windows S3 sleep transition with non-destructive bounded Office auto-save."""
+        if self.contingency_state == "SHUTDOWN_EXECUTING" or self.system_suspended:
+            return {"skipped": True}
+
+        with self.pipeline_lock:
+            self.system_suspended = True
+            self.suspend_started_epoch = time.time()
+            self.suspend_started_perf = time.perf_counter()
+            self._pending_fast_path_reason = None
+            if not self.contingency_triggered:
+                self.contingency_state = "SLEEP_SUSPENDED"
+
+        pre_sleep_docs_saved = 0
+        pre_sleep_save_timed_out = False
+        if self.pre_sleep_office_save and not self.contingency_triggered:
+            save_box: Dict[str, Any] = {}
+
+            def _pre_sleep_save_worker():
+                try:
+                    summary = execute_office_rescue(
+                        backup_dir=self.backup_dir,
+                        dry_run=self.dry_run,
+                        close_apps=False,
+                    )
+                    save_box["saved"] = int((summary or {}).get("total_documents_saved", 0))
+                except Exception as exc:
+                    logger.debug(f"Pre-sleep Office save skipped/error: {exc}")
+
+            t_save = threading.Thread(target=_pre_sleep_save_worker, daemon=True)
+            t_save.start()
+            t_save.join(timeout=1.5)
+            if t_save.is_alive():
+                pre_sleep_save_timed_out = True
+                logger.warning("Pre-sleep Office auto-save exceeded 1.5s budget; proceeding to OS sleep safely.")
+            pre_sleep_docs_saved = int(save_box.get("saved", 0))
+
+        logger.info(
+            f"SYSTEM SLEEP DETECTED ({source}): pausing blackout timeout monitoring "
+            f"(pre_sleep_docs_saved={pre_sleep_docs_saved}, timed_out={pre_sleep_save_timed_out})."
+        )
+        self._record_history(
+            "SYSTEM_SLEEP_SUSPEND",
+            f"Windows entering Sleep/Suspend ({source})",
+            {
+                "source": source,
+                "pre_sleep_office_save": self.pre_sleep_office_save,
+                "pre_sleep_docs_saved": pre_sleep_docs_saved,
+                "pre_sleep_save_timed_out": pre_sleep_save_timed_out,
+                "dry_run": self.dry_run,
+            },
+        )
+        self._write_live_state()
+        self._flush_log_handlers()
+        return {
+            "skipped": False,
+            "pre_sleep_docs_saved": pre_sleep_docs_saved,
+            "timed_out": pre_sleep_save_timed_out,
+        }
+
+    def _handle_system_resume(
+        self,
+        source: str = "WM_POWERBROADCAST:PBT_APMRESUMEAUTOMATIC",
+        jump_sec: Optional[float] = None,
+    ) -> bool:
+        """Handles Windows sleep wake-up and activates a post-resume Wi-Fi/ESP32 grace period."""
+        now = time.perf_counter()
+        now_epoch = time.time()
+        if (not self.system_suspended) and (now - self._last_resume_handled_perf) < 3.0:
+            logger.debug(f"Deduplicated duplicate resume event ({source}).")
+            return False
+
+        if self.suspend_started_epoch > 0:
+            sleep_duration = round(max(0.0, now_epoch - self.suspend_started_epoch), 1)
+        elif jump_sec is not None:
+            sleep_duration = round(max(0.0, float(jump_sec)), 1)
+        else:
+            sleep_duration = 0.0
+
+        with self.pipeline_lock:
+            self.system_suspended = False
+            self.suspend_started_epoch = 0.0
+            self.suspend_started_perf = 0.0
+            self._last_resume_handled_perf = now
+            self.last_sleep_duration_sec = sleep_duration
+            self.last_resume_wib = get_wib_timestamp_str()
+            self.last_heartbeat_time = now
+            self.resume_grace_until = now + self.resume_grace_sec
+            self._pending_fast_path_reason = None
+            self._post_resume_healthy_streak = 0
+            if not self.contingency_triggered:
+                self.contingency_state = "POST_RESUME_GRACE"
+
+        logger.info(
+            f"SYSTEM RESUME DETECTED ({source}): sleep_duration={sleep_duration}s | "
+            f"Post-resume grace active for {self.resume_grace_sec:.1f}s."
+        )
+        self._record_history(
+            "SYSTEM_SLEEP_RESUME",
+            f"Windows resumed from Sleep ({source}, duration={sleep_duration}s)",
+            {
+                "source": source,
+                "sleep_duration_sec": sleep_duration,
+                "resume_grace_seconds": self.resume_grace_sec,
+            },
+        )
+        if self.running:
+            def _refresh_net_bg():
+                try:
+                    self.local_ip = get_active_physical_ipv4()
+                    raw_gw = str(self.config.get("gateway_ip", "auto")).strip()
+                    if raw_gw.lower() in ("", "auto"):
+                        self.gateway_ip = discover_default_gateway()
+                except Exception:
+                    pass
+            threading.Thread(target=_refresh_net_bg, daemon=True).start()
+
+        self._write_live_state()
+        self._wakeup_event.set()
+        return True
+
     def _load_config(self) -> Dict[str, Any]:
         default_config = {
             "dry_run": True,
@@ -852,6 +1008,9 @@ class MasterDaemon:
             "auto_cancel_countdown_on_recovery": True,
             "redact_browser_window_titles": True,
             "history_log_max_bytes": 5 * 1024 * 1024,
+            "resume_grace_seconds": 30.0,
+            "sleep_clock_jump_threshold_seconds": 5.0,
+            "pre_sleep_office_save": True,
             "enable_tray_icon": True,
             "backup_dir": r"C:\Contingency_Backup",
         }
@@ -897,6 +1056,11 @@ class MasterDaemon:
             "browser_close_mode": self.browser_close_mode,
             "countdown_seconds": self.countdown_seconds,
             "countdown_recovery_heartbeats_required": self.countdown_recovery_heartbeats_required,
+            "system_suspended": self.system_suspended,
+            "in_resume_grace": time.perf_counter() < self.resume_grace_until,
+            "resume_grace_remaining_sec": round(max(0.0, self.resume_grace_until - time.perf_counter()), 1),
+            "last_resume_wib": self.last_resume_wib,
+            "last_sleep_duration_sec": self.last_sleep_duration_sec,
             "active_time_sec": health["active_time_sec"],
             "active_time_hms": health["active_time_hms"],
             "desktop_condition": health["desktop_condition"],
@@ -1039,27 +1203,61 @@ class MasterDaemon:
                                 payload={**payload, "sentry_ip": addr[0], "grid_state": 0, "status": "MAINS_FAIL"},
                             )
                             now = time.perf_counter()
+                            in_sleep_guard = self.system_suspended or ((now - self._last_resume_handled_perf) < 2.0)
                             with self.pipeline_lock:
                                 in_cooldown = now < self.abort_cooldown_until
                                 awaiting_rearm = self._awaiting_rearm
                                 already_active = self.contingency_triggered or (self._pending_fast_path_reason is not None)
-                                should_queue = (not in_cooldown) and (not already_active) and (not awaiting_rearm)
+                                should_queue = (not in_cooldown) and (not already_active) and (not awaiting_rearm) and (not in_sleep_guard)
                                 if should_queue:
                                     self._pending_fast_path_reason = "FAST_PATH_MAINS_FAIL_PACKET"
                             if should_queue:
                                 logger.critical(f"PATH A CANDIDATE: Fast-Path MAINS_FAIL packet from {addr}: {payload}")
                                 self._wakeup_event.set()
+                            elif in_sleep_guard:
+                                logger.debug(f"Suppressed Path A MAINS_FAIL packet from {addr} during sleep/resume guard.")
                             elif awaiting_rearm:
                                 logger.debug(f"Suppressed trailing MAINS_FAIL packet from {addr} while awaiting ESP32 re-arm.")
                             elif in_cooldown:
                                 logger.debug(f"Suppressed Path A MAINS_FAIL packet from {addr} during abort cooldown.")
                         else:
                             # Routine healthy heartbeat datagram received
+                            if self.system_suspended:
+                                self._handle_system_resume(source="UDP_HEARTBEAT_AFTER_SUSPEND")
                             now_hb = time.perf_counter()
                             in_abort_cooldown = (
                                 self.auto_reset_cooldown_on_stable_heartbeat
                                 and now_hb < self.abort_cooldown_until
                             )
+
+                            if (
+                                not self._awaiting_rearm
+                                and not in_abort_cooldown
+                                and not self.contingency_triggered
+                                and (now_hb < self.resume_grace_until or self.contingency_state.startswith("POST_RESUME_GRACE"))
+                            ):
+                                self.last_heartbeat_time = now_hb
+                                self.first_heartbeat_received = True
+                                self._post_resume_healthy_streak += 1
+                                if self._post_resume_healthy_streak >= self.countdown_recovery_heartbeats_required:
+                                    with self.pipeline_lock:
+                                        self.resume_grace_until = 0.0
+                                        self._post_resume_healthy_streak = 0
+                                        self.contingency_state = "IDLE / ARMED"
+                                    logger.info(
+                                        f"Post-resume stabilization complete ({self.countdown_recovery_heartbeats_required} healthy packets from {addr[0]}) -> IDLE / ARMED."
+                                    )
+                                    self._send_udp_ack(sock, addr[0])
+                                else:
+                                    self.contingency_state = (
+                                        f"POST_RESUME_GRACE ({self._post_resume_healthy_streak}/"
+                                        f"{self.countdown_recovery_heartbeats_required})"
+                                    )
+                                self._write_live_state(
+                                    sentry_ip=addr[0],
+                                    payload={**payload, "sentry_ip": addr[0], "status": "HEALTHY"},
+                                )
+                                continue
 
                             if self._awaiting_rearm or in_abort_cooldown:
                                 self._healthy_recovery_streak += 1
@@ -1255,6 +1453,8 @@ class MasterDaemon:
         with self.pipeline_lock:
             if self.contingency_triggered:
                 return True
+        if self.system_suspended or now < self.resume_grace_until:
+            return True
         if now < self.abort_cooldown_until or now < self.verify_backoff_until:
             return True
         if self.require_heartbeat_to_arm and not self.first_heartbeat_received:
@@ -1270,6 +1470,13 @@ class MasterDaemon:
         10-second countdown modal or closing any application.
         Returns (should_trigger, verified_reason_or_cancel_code).
         """
+        if self.system_suspended or time.perf_counter() < self.resume_grace_until:
+            logger.info("Pre-trigger verification skipped: system is suspended or in post-resume grace window.")
+            if not self.system_suspended and not self.contingency_triggered:
+                self.contingency_state = "POST_RESUME_GRACE"
+            self._write_live_state()
+            return False, "SLEEP_OR_RESUME_GRACE_ACTIVE"
+
         verify_started_at = time.perf_counter()
         reason_upper = str(candidate_reason or "").upper()
         is_fast_path = "MAINS_FAIL" in reason_upper or "FAST_PATH" in reason_upper
@@ -1283,6 +1490,12 @@ class MasterDaemon:
             while time.perf_counter() < deadline:
                 if not self.running or self.is_stop_requested():
                     return False, "STOP_REQUESTED_DURING_VERIFY"
+                if self.system_suspended or time.perf_counter() < self.resume_grace_until:
+                    logger.info("Fast-Path verification cancelled: system entered sleep or post-resume grace.")
+                    if not self.system_suspended and not self.contingency_triggered:
+                        self.contingency_state = "POST_RESUME_GRACE"
+                    self._write_live_state()
+                    return False, "SLEEP_OR_RESUME_GRACE_ACTIVE"
                 if self.last_heartbeat_time > verify_started_at:
                     logger.info("Fast-Path verification cancelled: healthy heartbeat arrived during confirmation window.")
                     self.contingency_state = "IDLE / ARMED"
@@ -1325,6 +1538,13 @@ class MasterDaemon:
         while True:
             if not self.running or self.is_stop_requested():
                 return False, "STOP_REQUESTED_DURING_VERIFY"
+
+            if self.system_suspended or time.perf_counter() < self.resume_grace_until:
+                logger.info("Pre-trigger verification cancelled: system entered sleep or post-resume grace.")
+                if not self.system_suspended and not self.contingency_triggered:
+                    self.contingency_state = "POST_RESUME_GRACE"
+                self._write_live_state()
+                return False, "SLEEP_OR_RESUME_GRACE_ACTIVE"
 
             if self.last_heartbeat_time > verify_started_at:
                 logger.info("Pre-trigger verification cancelled: ESP32 heartbeat recovered!")
@@ -1817,12 +2037,7 @@ class MasterDaemon:
             self.contingency_state = "SHUTDOWN_EXECUTING"
             self._write_live_state()
             logger.critical("PERINGATAN: Mengeksekusi penutupan sistem operasi nyata...")
-            for lg_name in ("BCO", ""):
-                for h in list(logging.getLogger(lg_name).handlers):
-                    try:
-                        h.flush()
-                    except Exception:
-                        pass
+            self._flush_log_handlers()
             subprocess.run(
                 [
                     "shutdown",
@@ -1938,6 +2153,8 @@ class MasterDaemon:
                 icon_dir=os.path.join(self.log_dir, "icons"),
                 history_file_path=self.history_log_path,
                 on_os_shutdown=self._handle_manual_os_shutdown,
+                on_power_suspend=self._handle_system_suspend,
+                on_power_resume=self._handle_system_resume,
             )
             self._tray.start()
 
@@ -1959,6 +2176,8 @@ class MasterDaemon:
         try:
             last_state_write = 0.0
             last_health_log = self.start_time
+            prev_loop_perf = self.start_time
+            prev_loop_epoch = time.time()
             while self.running:
                 if self.is_stop_requested():
                     logger.warning("Stop flag detected (bco_stop.flag). Shutting down daemon cleanly.")
@@ -1980,6 +2199,24 @@ class MasterDaemon:
                         self._pending_fast_path_reason = None
 
                 now = time.perf_counter()
+                now_epoch = time.time()
+                clock_jump = self.detect_sleep_clock_jump(prev_loop_perf, now, prev_loop_epoch, now_epoch)
+                prev_loop_perf = now
+                prev_loop_epoch = now_epoch
+                if clock_jump is not None and not self.contingency_triggered:
+                    self._handle_system_resume(source="CLOCK_JUMP_DETECTED", jump_sec=clock_jump)
+                    now = time.perf_counter()
+                    prev_loop_perf = now
+                    prev_loop_epoch = time.time()
+
+                if (
+                    not self.system_suspended
+                    and not self.contingency_triggered
+                    and self.contingency_state.startswith("POST_RESUME_GRACE")
+                    and now >= self.resume_grace_until
+                ):
+                    self.contingency_state = "IDLE / ARMED"
+
                 if now - last_state_write >= 0.5:
                     self._write_live_state()
                     last_state_write = now
@@ -1998,6 +2235,8 @@ class MasterDaemon:
                         completed = self.trigger_mitigation_pipeline(trigger_reason=verified_reason)
                         if completed:
                             break
+                    prev_loop_perf = time.perf_counter()
+                    prev_loop_epoch = time.time()
                 elif not self.should_skip_timeout_evaluation(now):
                     elapsed_heartbeat = now - self.last_heartbeat_time
 
@@ -2014,6 +2253,8 @@ class MasterDaemon:
                             completed = self.trigger_mitigation_pipeline(trigger_reason=verified_reason)
                             if completed:
                                 break
+                        prev_loop_perf = time.perf_counter()
+                        prev_loop_epoch = time.time()
 
                 self._wakeup_event.wait(timeout=0.05)
         except KeyboardInterrupt:
