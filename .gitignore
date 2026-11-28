@@ -20,3 +20,11 @@ logs/
 *.bak
 .DS_Store
 Thumbs.db
+
+# Host-local configuration (never commit)
+config/installed_host.json
+config/orchestrator_config.local.json
+
+# Stray root-level ERC reports (canonical copy lives in hardware/)
+/*.rpt
+

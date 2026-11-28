@@ -1,0 +1,7 @@
+# Runtime (Windows 10/11, Python 3.10+)
+psutil>=5.9
+pywin32>=306
+Pillow>=10.0
+rich>=13.0
+# Development / tests
+pytest>=8.0

@@ -26,9 +26,9 @@ PDF_FILE = HARDWARE_DIR / "bco_sentry_schematic.pdf"
 PNG_FILE = HARDWARE_DIR / "bco_sentry_schematic.png"
 PNG_SYNCED = HARDWARE_DIR / "bco_sentry_schematic_synced.png"
 
-KICAD_CLI = r"C:\Program Files\KiCad\10.0\bin\kicad-cli.exe"
-PDFTOPPM = r"C:\Users\ahmad\AppData\Local\Programs\MiKTeX\miktex\bin\x64\pdftoppm.exe"
-WORKSHEET = r"C:\Antigravity\PRISM_ENGINEERING_HUB\05_DRAWING_STANDARDS\02_KiCad_Worksheets\uhamka_prism.kicad_wks"
+KICAD_CLI = os.environ.get("KICAD_CLI", shutil.which("kicad-cli") or r"C:\Program Files\KiCad\10.0\bin\kicad-cli.exe")
+PDFTOPPM = os.environ.get("PDFTOPPM", shutil.which("pdftoppm") or "pdftoppm")
+WORKSHEET = os.environ.get("BCO_KICAD_WORKSHEET", r"C:\Antigravity\PRISM_ENGINEERING_HUB\05_DRAWING_STANDARDS\02_KiCad_Worksheets\uhamka_prism.kicad_wks")
 
 def u():
     return str(uuid.uuid4())
@@ -500,8 +500,11 @@ def export_schematic_artifacts():
     temp_dir = HARDWARE_DIR / "_kicad_sch_export_tmp"
     temp_dir.mkdir(parents=True, exist_ok=True)
     
-    # 1. Export SVG with drawing-sheet
-    cmd_svg = [KICAD_CLI, "sch", "export", "svg", "--drawing-sheet", str(WORKSHEET), "-o", str(temp_dir), str(SCH_FILE)]
+    # 1. Export SVG with drawing-sheet (optional when local worksheet exists)
+    cmd_svg = [KICAD_CLI, "sch", "export", "svg"]
+    if Path(WORKSHEET).exists():
+        cmd_svg.extend(["--drawing-sheet", str(WORKSHEET)])
+    cmd_svg.extend(["-o", str(temp_dir), str(SCH_FILE)])
     print(f"$ {' '.join(cmd_svg)}")
     res = subprocess.run(cmd_svg, capture_output=True, text=True)
     if res.returncode != 0:
@@ -514,8 +517,11 @@ def export_schematic_artifacts():
         print(f"[OK] Master Vector Schematic SVG saved to: {SVG_FILE}")
         print(f"[OK] KiCad Vector Schematic SVG saved to: {KICAD_SVG_FILE}")
         
-    # 2. Export PDF with drawing-sheet
-    cmd_pdf = [KICAD_CLI, "sch", "export", "pdf", "--drawing-sheet", str(WORKSHEET), "-o", str(PDF_FILE), str(SCH_FILE)]
+    # 2. Export PDF with drawing-sheet (optional when local worksheet exists)
+    cmd_pdf = [KICAD_CLI, "sch", "export", "pdf"]
+    if Path(WORKSHEET).exists():
+        cmd_pdf.extend(["--drawing-sheet", str(WORKSHEET)])
+    cmd_pdf.extend(["-o", str(PDF_FILE), str(SCH_FILE)])
     print(f"$ {' '.join(cmd_pdf)}")
     res_pdf = subprocess.run(cmd_pdf, capture_output=True, text=True)
     if res_pdf.returncode != 0:
@@ -523,7 +529,7 @@ def export_schematic_artifacts():
     print(f"[OK] Master Vector Schematic PDF saved to: {PDF_FILE}")
 
     # 3. High-resolution 300 DPI Rasterization via pdftoppm
-    if PDF_FILE.exists() and Path(PDFTOPPM).exists():
+    if PDF_FILE.exists() and (Path(PDFTOPPM).exists() or shutil.which(PDFTOPPM)):
         ppm_prefix = temp_dir / "sch_page"
         cmd_ppm = [PDFTOPPM, "-png", "-r", "300", str(PDF_FILE), str(ppm_prefix)]
         print(f"$ {' '.join(cmd_ppm)}")
