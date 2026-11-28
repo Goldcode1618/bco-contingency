@@ -4,6 +4,18 @@ Semua perubahan penting pada proyek **Blackout Contingency Orchestrator (BCO)** 
 
 ---
 
+## [1.1.0] - 2026-11-28 — Sleep/Resume Awareness & Crash-Prevention
+
+### Ditambahkan & Diperkeras
+- **Deteksi Daya Windows `WM_POWERBROADCAST`**: `src/tray_indicator.py` menangani `PBT_APMSUSPEND`, `PBT_APMRESUMEAUTOMATIC`, dan `PBT_APMRESUMESUSPEND`, memetakan status `SLEEP_SUSPENDED` / `POST_RESUME_GRACE` pada icon & tooltip tray (`Mode Sleep (S3)` / `Bangun Sleep...`).
+- **Pre-Sleep Office Auto-Save Non-Destruktif**: Menambahkan parameter `close_apps: bool = True` di `src/office_rescue.py`; saat PC masuk S3 (`pre_sleep_office_save: true`), daemon menyimpan dokumen aktif Word/Excel/PowerPoint secara terikat (`1.5s` budget, `close_apps=False`) tanpa menutup dokumen/aplikasi.
+- **Post-Resume Grace Period & Early 3-Heartbeat Re-Arm**: Masa tenggang `30.0 detik` (`resume_grace_seconds`) pasca-bangun memblokir *false trigger* saat Wi-Fi melakukan *re-associate*, mereset IP/gateway di background, dan otomatis kembali `IDLE / ARMED` lebih awal setelah `3` heartbeat `HEALTHY`.
+- **Loop Clock-Jump Fallback Guard & Sleep Guards**: `detect_sleep_clock_jump()` mendeteksi lonjakan waktu `>= 5.0 detik` (`sleep_clock_jump_threshold_seconds`) bila event Win32 terlewat, disertai penjagaan pada `should_skip_timeout_evaluation()`, `verify_before_trigger()`, dan penekanan `MAINS_FAIL` sesaat (`< 2s`) pasca-bangun.
+- **Forensik KPI Sleep/Resume**: Menambahkan `SYSTEM_SLEEP_SUSPEND` / `SYSTEM_SLEEP_RESUME` beserta `total_sleep_suspends` & `total_sleep_resumes` pada `src/audit_logger.py` dan `scripts/bco_history_report.py`.
+- **Suite Simulasi Otomatis**: Total pengujian diperluas dari `96 passed` menjadi **`104 passed`** (termasuk 8 uji Sleep/Resume baru, 0 error, 0 warning).
+
+---
+
 ## [1.0.0] - 2026-11-28 — AM5 Sovereign Production Release
 
 ### Rilis Publik GitHub

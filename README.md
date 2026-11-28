@@ -1,6 +1,6 @@
-# Blackout Contingency Orchestrator (BCO) `v1.0.0`
+# Blackout Contingency Orchestrator (BCO) `v1.1.0`
 
-[![Version](https://img.shields.io/badge/version-1.0.0-blue.svg)](BCO_VERSION.json)
+[![Version](https://img.shields.io/badge/version-1.1.0-blue.svg)](BCO_VERSION.json)
 [![License](https://img.shields.io/badge/license-Apache--2.0-green.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6.svg)](#quick-start-untuk-pengguna-baru)
 [![Hardware](https://img.shields.io/badge/hardware-ESP32--C3-E7352C.svg)](#galeri-hardware)
@@ -37,7 +37,7 @@ Di Indonesia, pemadaman listrik PLN sering terjadi mendadak—dan tak jarang lan
 
 ```mermaid
 flowchart LR
-    ESP["ESP32-C3 Sentry\n(GPIO2 ADC Mains)"] -->|UDP :50505\nHEALTHY / MAINS_FAIL| DAEMON["bco_daemon.py\n(BCO v1.0.0)"]
+    ESP["ESP32-C3 Sentry\n(GPIO2 ADC Mains)"] -->|UDP :50505\nHEALTHY / MAINS_FAIL| DAEMON["bco_daemon.py\n(BCO v1.1.0)"]
     GW["Router Gateway\n(ICMP / TCP)"] -->|Tri-Path Probe| DAEMON
     DAEMON -->|Path A / B / C Terkonfirmasi| P1["Phase 1: Countdown 20s\n(Anti-Kedip: 3 HEALTHY Batal)"]
     P1 -->|EXPIRED / EXECUTE_NOW| P2["Phase 2: Office COM Rescue\n(+ Local Backup Fallback)"]
@@ -46,7 +46,7 @@ flowchart LR
     DAEMON --> LOGS["C:\\Contingency_Backup\\Logs\n(Audit JSON, History JSONL, Summary MD)"]
 ```
 
-### Fitur Inti `BCO v1.0.0`
+### Fitur Inti `BCO v1.1.0`
 1. **Tri-Path Blackout Verification (`Path A / B / C`)**:
    - **Path A**: Paket instan `MAINS_FAIL` (`grid_state=0`) dari ESP32-C3 + verifikasi singkat saat router masih online.
    - **Path B**: Router & ESP32 sama-sama mati serta bebas beacon palsu (`SoftAP` mati → listrik total padam).
@@ -59,8 +59,11 @@ flowchart LR
    - Menutup root window browser terlebih dahulu sebelum child renderer agar Chrome menyimpan state sesi dan langsung menawarkan tombol **"Restore pages?"** saat dibuka ulang.
 5. **Pre-Shutdown Verification Gate, Flush & Hardened Real Shutdown**:
    - Memastikan target end-task bersih (`remaining_endtask_count == 0`), menunggu flush NTFS `2.0s`, melakukan flush seluruh file log ke disk, menjaga sinyal `WM_QUERYENDSESSION` agar tidak tercatat keliru sebagai manual shutdown, lalu mengeksekusi `shutdown /s /f /t 3`.
-6. **Forensik Log & Privasi `v1.0.0`**:
-   - Setiap catatan riwayat menyertakan `"bco_version": "1.0.0"`, rotasi arsip otomatis (`history_log_max_bytes: 5 MB`), dan redaksi privasi judul tab browser (`redact_browser_window_titles: true`).
+6. **Sleep/Resume Awareness & Pre-Sleep Office Save (`v1.1.0`)**:
+   - Menangani event daya Windows `WM_POWERBROADCAST` (`PBT_APMSUSPEND` / `PBT_APMRESUMEAUTOMATIC` / `PBT_APMRESUMESUSPEND`) serta fallback *Loop Clock-Jump Guard* (`>= 5.0s`).
+   - Menyimpan dokumen Office aktif secara non-destruktif sebelum masuk Sleep (`pre_sleep_office_save: true`, batas `1.5s`, `close_apps=False`), mengaktifkan *Post-Resume Grace* (`30s`) agar Wi-Fi reconnect bersih tanpa false shutdown, dan otomatis siap lebih awal setelah `3` heartbeat `HEALTHY`.
+7. **Forensik Log & Privasi `v1.1.0`**:
+   - Setiap catatan riwayat menyertakan `"bco_version": "1.1.0"`, rotasi arsip otomatis (`history_log_max_bytes: 5 MB`), dan redaksi privasi judul tab browser (`redact_browser_window_titles: true`).
 
 ---
 
@@ -137,6 +140,9 @@ BCO menggunakan konfigurasi berlapis agar repository publik tetap aman dan setel
 | `browser_close_mode` | `"terminate"` | Mode penutupan browser agar mendukung pemulihan tab (*Restore pages?*) |
 | `redact_browser_window_titles` | `true` | Menyensor judul tab browser pada log/snapshot audit |
 | `history_log_max_bytes` | `5242880` | Batas ukuran rotasi arsip log (`5 MB`) ke `Logs/archive/` |
+| `resume_grace_seconds` | `30.0` | Masa tenggang stabilisasi Wi-Fi setelah bangun dari S3 Sleep (batal lebih awal pada `3` paket `HEALTHY`) |
+| `sleep_clock_jump_threshold_seconds` | `5.0` | Ambang deteksi *clock jump* sebagai cadangan bila event `WM_POWERBROADCAST` terlewat |
+| `pre_sleep_office_save` | `true` | Simpan dokumen Office non-destruktif (`close_apps=false`) sesaat sebelum PC masuk S3 Sleep |
 | `backup_dir` | `"C:\\Contingency_Backup"` | Direktori penyimpanan dokumen fallback & folder `Logs/` |
 | `gateway_ip` | `"auto"` | Deteksi otomatis gateway fisik aktif (bisa di-pin di override lokal) |
 
@@ -158,7 +164,7 @@ BCO menggunakan konfigurasi berlapis agar repository publik tetap aman dan setel
 | File / Folder | Fungsi |
 | :--- | :--- |
 | `bco_history.jsonl` | Ledger histori machine-readable terstruktur (boot autorun, trigger BCO, auto-rearm, manual shutdown, versi BCO) |
-| `bco_history.log` | Ledger histori human-readable dengan format `[WIB] [v1.0.0] [HOST] [EVENT]` |
+| `bco_history.log` | Ledger histori human-readable dengan format `[WIB] [v1.1.0] [HOST] [EVENT]` |
 | `BCO_History_Summary.md` | Laporan ringkasan statistik & kronologi terbaru hasil generator [`scripts/bco_history_report.py`](scripts/bco_history_report.py) |
 | `bco_daemon.log` | Log diagnostik rotating worker daemon, UDP listener, verifikasi Tri-Path, dan Phase 1–4 |
 | `bco_contingency.log` | Garis waktu audit kronologis per sesi trigger BCO |
@@ -181,11 +187,12 @@ BCO menggunakan konfigurasi berlapis agar repository publik tetap aman dan setel
 
 ## Referensi Deployment (AM5 / `GOLDENRATIO1618`)
 
-`BCO v1.0.0` telah diuji langsung pada workstation AM5 (**Windows 11, Ryzen 5 8600G / 32GB DDR5**) berpasangan dengan **ESP32-C3 Sentry**:
+`BCO v1.1.0` telah diuji langsung pada workstation AM5 (**Windows 11, Ryzen 5 8600G / 32GB DDR5**) berpasangan dengan **ESP32-C3 Sentry**:
 - **Opsi A (`dry_run: true`)** & **Opsi B (`LIVE Save & End-Task`)**: Office COM rescue + Chrome Direct End-Task dengan *Restore pages?* + auto-rearm terverifikasi bersih.
 - **Opsi C (`LIVE Full Shutdown Aktif`)**: Real OS shutdown (`shutdown /s /f /t 3`), audit forensik utuh hingga disk, dan Dual-Autostart pasca cold-boot terverifikasi.
 - **Uji Anti-Kedip PLN**: Cabut ESP32 → Countdown 20s → Colok ulang sebelum waktu habis → `3/3` heartbeat `HEALTHY` membatalkan shutdown dalam hitungan milidetik dan kembali `IDLE / ARMED`.
-- **Suite Otomatis**: `96 passed` (`pytest -v -W error::pytest.PytestUnhandledThreadExceptionWarning`, 0 error, 0 warning).
+- **Proteksi Sleep/Resume**: Simulasi `WM_POWERBROADCAST` (`PBT_APMSUSPEND` / `PBT_APMRESUME*`), pre-sleep save non-destruktif, early 3-heartbeat re-arm, dan clock-jump fallback guard terverifikasi.
+- **Suite Otomatis**: `104 passed` (`pytest -v -W error::pytest.PytestUnhandledThreadExceptionWarning`, 0 error, 0 warning).
 
 ---
 
