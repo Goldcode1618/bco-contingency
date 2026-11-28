@@ -1,0 +1,37 @@
+# Changelog — Blackout Contingency Orchestrator (BCO)
+
+Semua perubahan penting pada proyek **Blackout Contingency Orchestrator (BCO)** dicatat di dokumen ini.
+
+---
+
+## [1.0.0] - 2026-11-28 — AM5 Sovereign Production Release
+
+### Rilis Publik GitHub
+- **Konfigurasi Aman + Override Lokal**: Mengubah `config/orchestrator_config.json` menjadi default publik yang aman (`dry_run: true`, `enable_os_shutdown: false`, `allowed_hostnames: []`, `require_install_marker: false`, `gateway_ip: "auto"`), menambahkan mekanisme overlay `apply_local_config_overlay()` untuk `config/orchestrator_config.local.json` (ter-ignore Git) + template `config/orchestrator_config.local.example.json`, serta indikator `config_local_override_active` pada `bco_live_state.json`.
+- **Standar Repo Terbuka**: Menambahkan `LICENSE` (Apache-2.0), `requirements.txt`, dan `.gitattributes`; mengabaikan `config/installed_host.json` & `config/orchestrator_config.local.json` di `.gitignore`; membersihkan laporan ERC duplikat di root serta firmware v1.1 lama; serta memportabelkan path tool pada `hardware/generate_kicad_schematic.py`.
+- **Dokumentasi Publik**: Menyusun ulang `README.md` dengan galeri hardware (topologi, skematik KiCad, perfboard, enclosure CAD), BOM ringkas 14 komponen, panduan keselamatan 5V vs 220V, serta Quick Start pengguna baru.
+
+### Ditambahkan
+- **Single Source of Truth Versioning**: Menambahkan `src/version.py`, `BCO_VERSION.json`, serta penyelarasan metadata pada `CITATION.cff`, `.zenodo.json`, `README.md`, dan `CHANGELOG.md`.
+- **Anti-Kedip PLN Saat Countdown**: Menambahkan parameter `countdown_recovery_heartbeats_required` (default `3`), menaikkan `countdown_seconds` ke `20`, mereset streak saat terjadi kedip `MAINS_FAIL`, dan mengirim notifikasi tray saat pemulihan `AUTO_CANCELLED_RECOVERED`.
+- **Chrome Direct End-Task (`browser_close_mode: "terminate"`)**: Menutup root window browser terlebih dahulu sebelum child renderer agar Chrome mempertahankan state crash-recovery (*Restore pages?*) secara instan.
+- **Dual-Autostart Windows**: Menambahkan registrasi `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\BCO_Contingency_Daemon` di samping shortcut folder Startup pada `scripts/install_autostart_and_firewall.ps1` dan pembersihannya pada `scripts/stop_bco.ps1`.
+- **Subsistem Log & Histori `v1.0.0`**:
+  - Menambahkan tag `"bco_version": "1.0.0"` pada `bco_history.jsonl`, `bco_history.log`, `bco_contingency.log`, `BCO_Audit_*.json`, dan `bco_live_state.json`.
+  - Menambahkan rotasi log otomatis berbasis ukuran (`rotate_log_if_needed`, batas default `5 MB`) menuju `Logs\archive\`.
+  - Menambahkan redaksi privasi judul tab browser (`redact_browser_window_titles: true`) pada `capture_important_apps_snapshot()`.
+  - Menambahkan `summarize_history()`, CLI `scripts/bco_history_report.py`, dan launcher satu klik `VIEW_BCO_HISTORY.bat`.
+- **Peningkatan System Tray & Cockpit**: Menampilkan versi `v1.0.0`, status mode 3 tingkat (`DRY-RUN`, `LIVE Save & End-Task`, `LIVE Full Shutdown Aktif`), serta menu klik-kanan `"Buka Folder Log"`.
+
+### Diperbaiki & Diperkeras
+- **Hardening Real OS Shutdown (`Opsi C`)**: Flush eksplisit semua handler log sebelum `shutdown /s /f /t 3` dan penjagaan `_handle_manual_os_shutdown()` agar `SHUTDOWN_EXECUTING` milik BCO tidak tercatat keliru sebagai manual shutdown.
+- **Filter Anti-Loopback `BCO_ACK`**: Mengabaikan paket UDP `BCO_ACK` di `_udp_listener_worker()` agar tidak terhitung sebagai heartbeat `HEALTHY`.
+- **Stabilitas AM5 & Smart Auto-Rearm**: Host Lock `GOLDENRATIO1618`, toleransi UTF-8 BOM pada JSON (`utf-8-sig`), Office COM rescue dengan fallback lokal, serta auto-rearm & auto-reset cooldown setelah ESP32 stabil kembali.
+- **Konsolidasi Launcher**: Mengubah `run_bco_silent.vbs` di root menjadi forwarder bersih menuju `scripts\run_bco_silent.vbs`.
+
+### Verifikasi Hardware Nyata yang Lulus Menuju `v1.0.0`
+- **Opsi A (`dry_run: true`)**: Simulasi lengkap tanpa shutdown nyata.
+- **Opsi B (`dry_run: false, enable_os_shutdown: false`)**: Chrome Direct End-Task + *Restore pages?* + multi-unplug auto-rearm terverifikasi di audit `16:13:57` dan `16:15:32 WIB`.
+- **Opsi C (`dry_run: false, enable_os_shutdown: true`)**: Real OS shutdown tuntas pada `16:22:25 WIB` (`BCO_Audit_20261128_162225.json`) + autorun pasca-reboot (`16:28:11 WIB`).
+- **Uji Anti-Kedip PLN**: Cabut ESP32 → Countdown 20s → Colok lagi sebelum waktu habis → `3/3` paket `HEALTHY` memicu `AUTO_CANCELLED_RECOVERED` bersih (`16:35:37 WIB`, `BCO_Audit_20261128_163537.json`).
+- **Suite Otomatis**: `pytest` lulus penuh (`96 passed`, 0 warning).

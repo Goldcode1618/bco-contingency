@@ -1,5 +1,7 @@
 {
   "title": "BCO-CONTINGENCY: Autonomous Mains-Collapse Detection Hardware and Three-Path Graceful Workstation Orchestrator",
+  "version": "1.0.0",
+  "publication_date": "2026-11-28",
   "description": "High-speed autonomous blackout mitigation architecture pairing a pre-diode voltage collapse hardware sentry with a 3-path contingency daemon for deterministic data preservation and graceful shutdown.",
   "upload_type": "software",
   "license": "Apache-2.0",
