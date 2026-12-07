@@ -64,6 +64,12 @@ if ($RemoveAutostart) {
             Write-Host "[OK] Removed Registry Run autostart: $RunKeyPath\$RunValueName" -ForegroundColor Yellow
         }
     }
+    $TaskName = "BCO_Contingency_Daemon"
+    $existingTask = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    if ($existingTask) {
+        Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
+        Write-Host "[OK] Unregistered Scheduled Task: $TaskName" -ForegroundColor Yellow
+    }
 }
 
 Write-Host "[DONE] BCO stopped cleanly. Force-terminated: $stopped. Stop flag set at: $StopFlag" -ForegroundColor Cyan

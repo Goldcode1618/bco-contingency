@@ -313,7 +313,7 @@ def get_active_physical_ipv4(fallback: str = "127.0.0.1") -> str:
 def verify_host_authorization(
     allowed_hostnames: Optional[List[str]] = None,
     require_install_marker: bool = False,
-    marker_path: str = r"C:\Antigravity\BCO-CONTINGENCY\config\installed_host.json",
+    marker_path: str = r"D:\Antigravity\BCO-CONTINGENCY\config\installed_host.json",
 ) -> Tuple[bool, str]:
     """
     Verifies this machine is authorized to run BCO (e.g. AM5 GOLDENRATIO1618 or an explicitly
@@ -664,7 +664,7 @@ def evaluate_decision_tree(elapsed_heartbeat: float, gateway_online: bool, heart
 
 
 class MasterDaemon:
-    def __init__(self, config_path: str = r"C:\Antigravity\BCO-CONTINGENCY\config\orchestrator_config.json"):
+    def __init__(self, config_path: str = r"D:\Antigravity\BCO-CONTINGENCY\config\orchestrator_config.json"):
         self.config_path = config_path
         self.config_local_override_keys: List[str] = []
         self.config = self._load_config()
@@ -692,6 +692,11 @@ class MasterDaemon:
         self.heartbeat_timeout_sec = float(self.config.get("heartbeat_timeout_ms", 750)) / 1000.0
         self.startup_grace_sec = float(self.config.get("startup_grace_seconds", 15.0))
         self.require_heartbeat_to_arm = bool(self.config.get("require_heartbeat_to_arm", True))
+        self.sentry_wait_alert_sec = max(0.0, float(self.config.get("sentry_wait_alert_seconds", 60.0)))
+        self.sentry_wait_alert_cooldown_sec = max(
+            0.0, float(self.config.get("sentry_wait_alert_cooldown_seconds", 600.0))
+        )
+        self.sentry_wait_alert_max_repeats = 3
         self.abort_cooldown_sec = float(self.config.get("abort_cooldown_seconds", 300.0))
         self.countdown_seconds = int(self.config.get("countdown_seconds", 15))
         raw_prompt_mode = str(self.config.get("presence_prompt_mode", "interactive_corner_prompt")).strip().lower()
@@ -752,6 +757,11 @@ class MasterDaemon:
         self._last_resume_handled_perf: float = -999.0
         self._post_resume_healthy_streak: int = 0
         self.first_heartbeat_received = False
+        self.last_sentry_reset_reason: str = ""
+        self._waiting_sentry_since_mono: float = time.monotonic()
+        self._sentry_wait_alert_active: bool = False
+        self._last_sentry_wait_alert_mono: float = -1e9
+        self._sentry_wait_alert_count: int = 0
         self.gateway_online = True
         self.contingency_triggered = False
         self.contingency_state = "WAITING_FOR_SENTRY" if self.require_heartbeat_to_arm else "IDLE / ARMED"
@@ -950,6 +960,8 @@ class MasterDaemon:
             self._post_resume_healthy_streak = 0
             if not self.contingency_triggered:
                 self.contingency_state = "POST_RESUME_GRACE"
+            if not self.first_heartbeat_received:
+                self._reset_waiting_sentry_watchdog()
 
         logger.info(
             f"SYSTEM RESUME DETECTED ({source}): sleep_duration={sleep_duration}s | "
@@ -998,6 +1010,8 @@ class MasterDaemon:
             "heartbeat_timeout_ms": 750,
             "startup_grace_seconds": 15,
             "require_heartbeat_to_arm": True,
+            "sentry_wait_alert_seconds": 60.0,
+            "sentry_wait_alert_cooldown_seconds": 600.0,
             "abort_cooldown_seconds": 300,
             "countdown_seconds": 15,
             "presence_prompt_mode": "interactive_corner_prompt",
@@ -1033,6 +1047,11 @@ class MasterDaemon:
             self.last_telemetry = payload
         v_sense = float(self.last_telemetry.get("v_sense", 0.0))
         hb_age = round(max(0.0, time.perf_counter() - self.last_heartbeat_time), 3) if self.first_heartbeat_received else -1.0
+        wait_elapsed = (
+            round(max(0.0, time.monotonic() - self._waiting_sentry_since_mono), 1)
+            if not self.first_heartbeat_received
+            else 0.0
+        )
         health = self.system_monitor.sample()
         return {
             "bco_version": BCO_VERSION,
@@ -1041,6 +1060,9 @@ class MasterDaemon:
             "daemon_pid": os.getpid(),
             "udp_port": self.udp_port,
             "sentry_connected": self.first_heartbeat_received,
+            "sentry_wait_elapsed_sec": wait_elapsed,
+            "sentry_wait_alert_active": bool(self._sentry_wait_alert_active and not self.first_heartbeat_received),
+            "sentry_reset_reason": self.last_sentry_reset_reason,
             "sentry_ip": sentry_ip or self.last_telemetry.get("sentry_ip", "Waiting..."),
             "v_sense": v_sense,
             "raw_adc": int((v_sense / 3.3) * 4095) if v_sense > 0 else 0,
@@ -1286,6 +1308,7 @@ class MasterDaemon:
                                 self.last_heartbeat_time = now_hb
                                 self.first_heartbeat_received = True
                                 self._healthy_recovery_streak = 0
+                                self._reset_waiting_sentry_watchdog()
 
                                 rearm_reason = (
                                     "AUTO_REARM_AFTER_NON_SHUTDOWN"
@@ -1296,16 +1319,19 @@ class MasterDaemon:
                                     f"ESP32-C3 Sentry RE-ARMED from {addr[0]} "
                                     f"({rearm_reason}, {self.stable_recovery_heartbeats_required} stable packets) -> IDLE / ARMED."
                                 )
+                                rearm_details = {
+                                    "reason": rearm_reason,
+                                    "sentry_ip": addr[0],
+                                    "v_sense": payload.get("v_sense"),
+                                    "rssi": payload.get("rssi"),
+                                    "seq": payload.get("seq"),
+                                }
+                                if payload.get("reset_reason"):
+                                    rearm_details["reset_reason"] = str(payload.get("reset_reason"))
                                 self._record_history(
                                     "SENTRY_REARMED",
                                     f"ESP32-C3 Sentry re-armed from {addr[0]} ({rearm_reason})",
-                                    {
-                                        "reason": rearm_reason,
-                                        "sentry_ip": addr[0],
-                                        "v_sense": payload.get("v_sense"),
-                                        "rssi": payload.get("rssi"),
-                                        "seq": payload.get("seq"),
-                                    },
+                                    rearm_details,
                                 )
                                 self._send_udp_ack(sock, addr[0])
                                 if self._tray:
@@ -1326,8 +1352,14 @@ class MasterDaemon:
                                 continue
 
                             was_unarmed = not self.first_heartbeat_received
+                            was_wait_alert = self._sentry_wait_alert_active
+                            waited_sec = round(max(0.0, time.monotonic() - self._waiting_sentry_since_mono), 1)
+                            prev_alert_count = self._sentry_wait_alert_count
+                            reset_reason = payload.get("reset_reason")
+                            if reset_reason:
+                                self.last_sentry_reset_reason = str(reset_reason)
+                            self.last_telemetry = {**payload, "sentry_ip": addr[0], "status": "HEALTHY"}
                             self.last_heartbeat_time = now_hb
-                            self.first_heartbeat_received = True
                             if self._in_countdown:
                                 self._countdown_recovery_streak += 1
                                 logger.info(
@@ -1343,21 +1375,49 @@ class MasterDaemon:
                             ):
                                 self.contingency_state = "IDLE / ARMED"
                             if was_unarmed:
+                                self._reset_waiting_sentry_watchdog()
+                                reset_note = f", reset={reset_reason}" if reset_reason else ""
                                 logger.info(
                                     f"ESP32-C3 Sentry connected from {addr[0]} "
-                                    f"(v_sense={payload.get('v_sense')}V, rssi={payload.get('rssi')}dBm) -> ARMED."
+                                    f"(v_sense={payload.get('v_sense')}V, rssi={payload.get('rssi')}dBm{reset_note}) -> ARMED."
                                 )
+                                armed_details: Dict[str, Any] = {
+                                    "sentry_ip": addr[0],
+                                    "v_sense": payload.get("v_sense"),
+                                    "rssi": payload.get("rssi"),
+                                    "seq": payload.get("seq"),
+                                }
+                                if reset_reason:
+                                    armed_details["reset_reason"] = str(reset_reason)
+                                if was_wait_alert:
+                                    armed_details["wait_alert_resolved"] = True
+                                    armed_details["waited_sec"] = waited_sec
                                 self._record_history(
                                     "SENTRY_ARMED",
                                     f"ESP32-C3 Sentry connected from {addr[0]}",
-                                    {
-                                        "sentry_ip": addr[0],
-                                        "v_sense": payload.get("v_sense"),
-                                        "rssi": payload.get("rssi"),
-                                        "seq": payload.get("seq"),
-                                    },
+                                    armed_details,
                                 )
+                                if was_wait_alert:
+                                    resolved_details: Dict[str, Any] = {
+                                        "sentry_ip": addr[0],
+                                        "waited_sec": waited_sec,
+                                        "alert_count": prev_alert_count,
+                                    }
+                                    if reset_reason:
+                                        resolved_details["reset_reason"] = str(reset_reason)
+                                    self._record_history(
+                                        "SENTRY_WAIT_RESOLVED",
+                                        f"ESP32-C3 Sentry connected after {waited_sec:.1f}s wait -> ARMED",
+                                        resolved_details,
+                                    )
+                                    if self._tray:
+                                        self._tray.notify(
+                                            "BCO: Sensor Terhubung — SIAGA PENUH",
+                                            f"ESP32 ({addr[0]}) aktif setelah menunggu {waited_sec:.0f}s. Proteksi ARMED.",
+                                            is_warning=False,
+                                        )
                                 self._send_udp_ack(sock, addr[0])
+                            self.first_heartbeat_received = True
                             self._write_live_state(
                                 sentry_ip=addr[0],
                                 payload={**payload, "sentry_ip": addr[0], "status": "HEALTHY"},
@@ -1446,6 +1506,89 @@ class MasterDaemon:
                 os.remove(self.pid_file_path)
         except Exception:
             pass
+
+    def _reset_waiting_sentry_watchdog(self, now_mono: Optional[float] = None) -> None:
+        """Resets monotonic watchdog timers for the WAITING_FOR_SENTRY episode."""
+        self._waiting_sentry_since_mono = time.monotonic() if now_mono is None else float(now_mono)
+        self._sentry_wait_alert_active = False
+        self._last_sentry_wait_alert_mono = -1e9
+        self._sentry_wait_alert_count = 0
+
+    def evaluate_waiting_sentry_watchdog(self, now_mono: Optional[float] = None) -> Optional[str]:
+        """
+        Evaluates how long the daemon has remained unarmed in WAITING_FOR_SENTRY using
+        time.monotonic() (immune to NTP wall-clock jumps), emitting one structured
+        bco_history.jsonl alert per episode and cooldown-gated tray reminders.
+        """
+        if (
+            self.first_heartbeat_received
+            or self.system_suspended
+            or self.contingency_triggered
+            or self.sentry_wait_alert_sec <= 0
+        ):
+            return None
+
+        current_mono = time.monotonic() if now_mono is None else float(now_mono)
+        wait_sec = max(0.0, current_mono - self._waiting_sentry_since_mono)
+        if wait_sec < self.sentry_wait_alert_sec:
+            return None
+
+        gw_txt = "ONLINE" if self.gateway_online else "OFFLINE"
+        post_boot = bool((self.last_auto_scan_summary or {}).get("post_boot_recovery_detected", False))
+
+        if not self._sentry_wait_alert_active:
+            self._sentry_wait_alert_active = True
+            self._sentry_wait_alert_count = 1
+            self._last_sentry_wait_alert_mono = current_mono
+            wait_rounded = round(wait_sec, 1)
+            logger.warning(
+                f"[WATCHDOG] WAITING_FOR_SENTRY exceeded {self.sentry_wait_alert_sec:.0f}s "
+                f"(elapsed={wait_rounded}s, gw={self.gateway_ip}:{gw_txt}, post_boot={post_boot}). "
+                "Proteksi belum ARMED."
+            )
+            self._record_history(
+                "SENTRY_WAIT_TIMEOUT_ALERT",
+                f"ESP32-C3 Sentry belum terhubung setelah {wait_rounded:.1f}s (Proteksi belum ARMED)",
+                {
+                    "wait_duration_sec": wait_rounded,
+                    "alert_threshold_sec": self.sentry_wait_alert_sec,
+                    "cooldown_sec": self.sentry_wait_alert_cooldown_sec,
+                    "gateway_ip": self.gateway_ip,
+                    "gateway_online": self.gateway_online,
+                    "post_boot_recovery_detected": post_boot,
+                    "alert_count": 1,
+                },
+            )
+            if self._tray:
+                self._tray.notify(
+                    "BCO: Sensor ESP32 Belum Terhubung",
+                    f"Menunggu {wait_rounded:.0f}s (GW {self.gateway_ip}: {gw_txt}). Proteksi belum ARMED.",
+                    is_warning=True,
+                )
+            self._write_live_state()
+            return "INITIAL_ALERT"
+
+        if (
+            self.sentry_wait_alert_cooldown_sec > 0
+            and self._sentry_wait_alert_count < self.sentry_wait_alert_max_repeats
+            and (current_mono - self._last_sentry_wait_alert_mono) >= self.sentry_wait_alert_cooldown_sec
+        ):
+            self._sentry_wait_alert_count += 1
+            self._last_sentry_wait_alert_mono = current_mono
+            wait_rounded = round(wait_sec, 1)
+            logger.warning(
+                f"[WATCHDOG] Reminder #{self._sentry_wait_alert_count}/{self.sentry_wait_alert_max_repeats}: "
+                f"ESP32-C3 Sentry masih belum terhubung (elapsed={wait_rounded}s, gw={gw_txt})."
+            )
+            if self._tray:
+                self._tray.notify(
+                    "BCO: Sensor ESP32 Masih Offline",
+                    f"Sudah {wait_rounded:.0f}s tanpa heartbeat (GW: {gw_txt}). Cek daya/Wi-Fi ESP32.",
+                    is_warning=True,
+                )
+            return "COOLDOWN_REMINDER"
+
+        return None
 
     def should_skip_timeout_evaluation(self, now: float) -> bool:
         """
@@ -1679,6 +1822,7 @@ class MasterDaemon:
             )
             self.first_heartbeat_received = False
             self.contingency_state = "SENTRY_DISCONNECTED (GATEWAY_OK)"
+            self._reset_waiting_sentry_watchdog()
             self.last_verification_summary = {
                 "path": "PATH_C",
                 "verified": False,
@@ -1881,6 +2025,7 @@ class MasterDaemon:
             self.start_time = now_reset
             self.first_heartbeat_received = False
             self._healthy_recovery_streak = 0
+            self._reset_waiting_sentry_watchdog()
             self._write_live_state()
             return False
 
@@ -2079,6 +2224,7 @@ class MasterDaemon:
             self.contingency_state = "WAITING_FOR_SENTRY (AUTO_REARM)"
             self.last_heartbeat_time = now_rearm
             self.start_time = now_rearm
+            self._reset_waiting_sentry_watchdog()
         self._write_live_state()
 
     def _should_start_tray(self) -> bool:
@@ -2114,6 +2260,7 @@ class MasterDaemon:
         self.start_time = time.perf_counter()
         self.last_heartbeat_time = self.start_time
         self.first_heartbeat_received = False
+        self._reset_waiting_sentry_watchdog()
         self.system_monitor.reset_start_time()
         with self.pipeline_lock:
             self._pending_fast_path_reason = None
@@ -2229,6 +2376,9 @@ class MasterDaemon:
                 if now - last_state_write >= 0.5:
                     self._write_live_state()
                     last_state_write = now
+
+                if self.running:
+                    self.evaluate_waiting_sentry_watchdog()
 
                 if now - last_health_log >= 900.0:
                     health = self.system_monitor.sample()

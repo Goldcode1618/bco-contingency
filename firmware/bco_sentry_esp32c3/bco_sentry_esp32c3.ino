@@ -12,6 +12,7 @@
 #include <WiFiMulti.h>
 #include <WiFiUdp.h>
 #include <Preferences.h>
+#include <esp_system.h>
 #include <esp_wifi.h>
 #include "wifi_secrets.h"
 
@@ -41,6 +42,9 @@
 #define SOFTAP_BEACON_SSID          "BCO_MAINS_OK_NO_ROUTER"
 #define SOFTAP_ACTIVATION_DELAY_MS  1500
 #define WIFI_RETRY_INTERVAL_MS      15000
+#define FULL_SCAN_RETRY_EVERY_N     4
+#define STA_FULL_SCAN_TIMEOUT_MS    6000
+#define SOFTAP_PAUSE_SETTLE_MS      150
 
 // -----------------------------------------------------------------------------------
 // GLOBAL INSTANCES & STATE
@@ -62,6 +66,7 @@ bool softApActive = false;
 // Grid state: 1 = Normal Grid Healthy, 0 = Mains Blackout / Drop
 int currentGridState = 1;
 bool emergencyBurstSent = false;
+String bootResetReason = "UNKNOWN";
 
 // Moving average filter (in millivolts) for smooth routine telemetries
 const int FILTER_SAMPLES = 8;
@@ -159,6 +164,7 @@ void printDiagnostics() {
   Serial.printf("Grid State      : %d (%s)\n", currentGridState, currentGridState == 1 ? "HEALTHY" : "MAINS_FAIL");
   Serial.printf("Wi-Fi Status    : %d (%s)\n", WiFi.status(), WiFi.status() == WL_CONNECTED ? "CONNECTED" : "DISCONNECTED");
   Serial.printf("SoftAP Beacon   : %s (%s)\n", softApActive ? "ACTIVE" : "INACTIVE", SOFTAP_BEACON_SSID);
+  Serial.printf("Boot Reset      : %s\n", bootResetReason.c_str());
   Serial.printf("UDP Fallback    : %s:%d\n", getFallbackUnicastIP().c_str(), UDP_PORT);
   if (WiFi.status() == WL_CONNECTED) {
     Serial.printf("SSID / RSSI     : %s (%d dBm)\n", WiFi.SSID().c_str(), WiFi.RSSI());
@@ -315,13 +321,143 @@ void sendEmergencyMainsFailBurst(float vSense, int rssi) {
   digitalWrite(PIN_STATUS_LED, HIGH); // Alarm LED Off (Active-LOW)
 }
 
+const char* getResetReasonLabel(esp_reset_reason_t reason) {
+  switch (reason) {
+    case ESP_RST_POWERON:   return "POWERON";
+    case ESP_RST_EXT:       return "EXT";
+    case ESP_RST_SW:        return "SW";
+    case ESP_RST_PANIC:     return "PANIC";
+    case ESP_RST_INT_WDT:   return "INT_WDT";
+    case ESP_RST_TASK_WDT:  return "TASK_WDT";
+    case ESP_RST_WDT:       return "WDT";
+    case ESP_RST_DEEPSLEEP: return "DEEPSLEEP";
+    case ESP_RST_BROWNOUT:  return "BROWNOUT";
+    case ESP_RST_SDIO:      return "SDIO";
+    default:                return "UNKNOWN";
+  }
+}
+
+uint32_t evaluateMainsFastPath() {
+  uint32_t mvInstant = readInstantSenseMv();
+  float vSenseInstant = mvInstant / 1000.0f;
+
+  if (mvInstant < V_SENSE_DROP_MV) {
+    if (softApActive) {
+      stopSoftApBeacon("MAINS_DROP_DETECTED");
+    }
+    if (currentGridState == 1 || !emergencyBurstSent) {
+      currentGridState = 0;
+      emergencyBurstSent = true;
+      if (WiFi.status() == WL_CONNECTED) {
+        sendEmergencyMainsFailBurst(vSenseInstant, WiFi.RSSI());
+      } else {
+        Serial.printf("[MAINS-DROP-OFFLINE] V_sense=%.3fV < 2.00V while Wi-Fi disconnected.\n", vSenseInstant);
+      }
+    }
+  } else if (mvInstant > V_SENSE_RECOVER_MV) {
+    if (currentGridState == 0) {
+      currentGridState = 1;
+      emergencyBurstSent = false;
+      Serial.println("[BCO-SENTRY] AC Mains Restored!");
+    }
+  }
+  return mvInstant;
+}
+
+bool attemptFullChannelStaConnectNonBlocking(unsigned long timeoutMs) {
+  unsigned long startMs = millis();
+  String customSsid = prefs.getString("ssid", "");
+  String customPass = prefs.getString("pass", "");
+
+  if (customSsid.length() > 0) {
+    Serial.printf("[BCO-SENTRY] Non-blocking STA reconnect to NVS '%s'...\n", customSsid.c_str());
+    WiFi.begin(customSsid.c_str(), customPass.c_str(), 0, NULL, false);
+    wifi_config_t conf;
+    if (esp_wifi_get_config(WIFI_IF_STA, &conf) == ESP_OK) {
+      conf.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+      conf.sta.pmf_cfg.capable = false;
+      conf.sta.pmf_cfg.required = false;
+      esp_wifi_set_config(WIFI_IF_STA, &conf);
+    }
+    esp_wifi_connect();
+    while (WiFi.status() != WL_CONNECTED && (millis() - startMs) < timeoutMs) {
+      evaluateMainsFastPath();
+      handleSerialCommands();
+      delay(25);
+    }
+    return (WiFi.status() == WL_CONNECTED);
+  }
+
+  Serial.println("[BCO-SENTRY] Starting async multi-channel STA scan...");
+  WiFi.scanDelete();
+  int scanStart = WiFi.scanNetworks(true, true);
+  if (scanStart == WIFI_SCAN_FAILED) {
+    WiFi.scanDelete();
+    Serial.println("[BCO-SENTRY] Async Wi-Fi scan failed to start.");
+    return false;
+  }
+
+  int n = WIFI_SCAN_RUNNING;
+  while ((millis() - startMs) < timeoutMs) {
+    evaluateMainsFastPath();
+    handleSerialCommands();
+    n = WiFi.scanComplete();
+    if (n != WIFI_SCAN_RUNNING) {
+      break;
+    }
+    delay(25);
+  }
+
+  if (n <= 0) {
+    WiFi.scanDelete();
+    Serial.printf("[BCO-SENTRY] Async STA scan yielded %d APs.\n", n);
+    return false;
+  }
+
+  const char* targetSsid = nullptr;
+  const char* targetPass = nullptr;
+  int bestRssi = -999;
+  bool primaryEnabled = (strcmp(WIFI_PRIMARY_PASS, "CHANGE_ME_WIFI_PASSWORD") != 0);
+
+  for (int i = 0; i < n; i++) {
+    String foundSsid = WiFi.SSID(i);
+    int rssi = WiFi.RSSI(i);
+    if (primaryEnabled && foundSsid == WIFI_PRIMARY_SSID && rssi > bestRssi) {
+      bestRssi = rssi;
+      targetSsid = WIFI_PRIMARY_SSID;
+      targetPass = WIFI_PRIMARY_PASS;
+    } else if (foundSsid == WIFI_SECONDARY_SSID && rssi > bestRssi) {
+      bestRssi = rssi;
+      targetSsid = WIFI_SECONDARY_SSID;
+      targetPass = WIFI_SECONDARY_PASS;
+    }
+  }
+  WiFi.scanDelete();
+
+  if (targetSsid == nullptr) {
+    Serial.println("[BCO-SENTRY] No configured SSID found across scanned channels.");
+    return false;
+  }
+
+  Serial.printf("[BCO-SENTRY] Connecting to '%s' (RSSI %d dBm)...\n", targetSsid, bestRssi);
+  WiFi.begin(targetSsid, targetPass);
+  while (WiFi.status() != WL_CONNECTED && (millis() - startMs) < timeoutMs) {
+    evaluateMainsFastPath();
+    handleSerialCommands();
+    delay(25);
+  }
+  WiFi.scanDelete();
+  return (WiFi.status() == WL_CONNECTED);
+}
+
 // -----------------------------------------------------------------------------------
 // SETUP INITIALIZATION
 // -----------------------------------------------------------------------------------
 void setup() {
   Serial.begin(115200);
   delay(300);
-  Serial.println("\n[BCO-SENTRY] Initializing ESP32-C3 Sentry Node v1.2...");
+  bootResetReason = String(getResetReasonLabel(esp_reset_reason()));
+  Serial.printf("\n[BCO-SENTRY] Initializing ESP32-C3 Sentry Node v1.2 (reset_reason=%s)...\n", bootResetReason.c_str());
 
   pinMode(PIN_STATUS_LED, OUTPUT);
   digitalWrite(PIN_STATUS_LED, HIGH); // LED Off initially (Active-LOW on SuperMini)
@@ -380,8 +516,8 @@ void setup() {
     }
     esp_wifi_connect();
   } else {
-    Serial.println("[BCO-SENTRY] Starting WiFiMulti scan/connect...");
-    wifiMulti.run(6000);
+    Serial.println("[BCO-SENTRY] Starting non-blocking multi-channel STA scan/connect...");
+    attemptFullChannelStaConnectNonBlocking(STA_FULL_SCAN_TIMEOUT_MS);
   }
   printDiagnostics();
 }
@@ -396,29 +532,7 @@ void loop() {
   handleSerialCommands();
 
   // 1. Always sense AC grid state on every loop cycle (even if Wi-Fi is disconnected)
-  uint32_t mvInstant = readInstantSenseMv();
-  float vSenseInstant = mvInstant / 1000.0f;
-
-  if (mvInstant < V_SENSE_DROP_MV) {
-    if (softApActive) {
-      stopSoftApBeacon("MAINS_DROP_DETECTED");
-    }
-    if (currentGridState == 1 || !emergencyBurstSent) {
-      currentGridState = 0;
-      emergencyBurstSent = true;
-      if (WiFi.status() == WL_CONNECTED) {
-        sendEmergencyMainsFailBurst(vSenseInstant, WiFi.RSSI());
-      } else {
-        Serial.printf("[MAINS-DROP-OFFLINE] V_sense=%.3fV < 2.00V while Wi-Fi disconnected.\n", vSenseInstant);
-      }
-    }
-  } else if (mvInstant > V_SENSE_RECOVER_MV) {
-    if (currentGridState == 0) {
-      currentGridState = 1;
-      emergencyBurstSent = false;
-      Serial.println("[BCO-SENTRY] AC Mains Restored!");
-    }
-  }
+  uint32_t mvInstant = evaluateMainsFastPath();
 
   // 2. Check Wi-Fi Connection State & SoftAP Alive Beacon (Anti-False-Positive Router Mati)
   if (WiFi.status() != WL_CONNECTED) {
@@ -432,17 +546,37 @@ void loop() {
       startSoftApBeacon();
     }
 
-    // Reconnect attempt interval >= 15s (non-aggressive when SoftAP is active to avoid channel hopping disruption)
+    // Reconnect attempt interval >= 15s; pause SoftAP every FULL_SCAN_RETRY_EVERY_N cycles (60s) if 0 SoftAP clients
     if (currentMillis - lastWifiCheckMillis >= WIFI_RETRY_INTERVAL_MS) {
       lastWifiCheckMillis = currentMillis;
       wifiRetryCount++;
       String customSsid = prefs.getString("ssid", "");
       if (softApActive) {
-        Serial.printf("[BCO-SENTRY] SoftAP beacon active; gentle STA reconnect attempt #%u...\n", wifiRetryCount);
-        esp_wifi_connect();
+        if ((wifiRetryCount % FULL_SCAN_RETRY_EVERY_N) == 0) {
+          uint8_t clientCount = WiFi.softAPgetStationNum();
+          if (clientCount == 0) {
+            Serial.printf("[BCO-SENTRY] Retry #%u: pausing SoftAP for %ums non-blocking full-channel STA scan...\n",
+                          wifiRetryCount, STA_FULL_SCAN_TIMEOUT_MS);
+            stopSoftApBeacon("FULL_CHANNEL_STA_SCAN");
+            delay(SOFTAP_PAUSE_SETTLE_MS);
+            WiFi.mode(WIFI_STA);
+            WiFi.setTxPower(WIFI_POWER_11dBm);
+            bool reconnected = attemptFullChannelStaConnectNonBlocking(STA_FULL_SCAN_TIMEOUT_MS);
+            if (!reconnected && readInstantSenseMv() >= V_SENSE_RECOVER_MV) {
+              startSoftApBeacon();
+            }
+          } else {
+            Serial.printf("[BCO-SENTRY] Retry #%u: %u SoftAP client(s) connected; skipping pause, passive esp_wifi_connect().\n",
+                          wifiRetryCount, clientCount);
+            esp_wifi_connect();
+          }
+        } else {
+          Serial.printf("[BCO-SENTRY] SoftAP beacon active; gentle STA reconnect attempt #%u...\n", wifiRetryCount);
+          esp_wifi_connect();
+        }
       } else if (customSsid.length() == 0 || wifiRetryCount >= 2) {
-        Serial.println("[BCO-SENTRY] Retrying Wi-Fi via WiFiMulti fallback...");
-        wifiMulti.run(6000);
+        Serial.println("[BCO-SENTRY] Retrying Wi-Fi via non-blocking full-channel scan...");
+        attemptFullChannelStaConnectNonBlocking(STA_FULL_SCAN_TIMEOUT_MS);
       } else {
         Serial.printf("[BCO-SENTRY] Waiting for '%s' (status=%d)...\n", customSsid.c_str(), WiFi.status());
       }
@@ -476,16 +610,30 @@ void loop() {
     int rssi = WiFi.RSSI();
 
     if (currentGridState == 1) {
-      char routinePayload[192];
-      snprintf(
-        routinePayload,
-        sizeof(routinePayload),
-        "{\"node\": \"BCO_SENTRY_HW\", \"seq\": %u, \"grid_state\": 1, \"v_sense\": %.3f, \"rssi\": %d, \"uptime_ms\": %lu}",
-        packetSequence++,
-        vSenseRoutine,
-        rssi,
-        currentMillis
-      );
+      char routinePayload[256];
+      uint32_t seqToSend = packetSequence++;
+      if (seqToSend == 0) {
+        snprintf(
+          routinePayload,
+          sizeof(routinePayload),
+          "{\"node\": \"BCO_SENTRY_HW\", \"seq\": %u, \"grid_state\": 1, \"v_sense\": %.3f, \"rssi\": %d, \"uptime_ms\": %lu, \"reset_reason\": \"%s\"}",
+          seqToSend,
+          vSenseRoutine,
+          rssi,
+          currentMillis,
+          bootResetReason.c_str()
+        );
+      } else {
+        snprintf(
+          routinePayload,
+          sizeof(routinePayload),
+          "{\"node\": \"BCO_SENTRY_HW\", \"seq\": %u, \"grid_state\": 1, \"v_sense\": %.3f, \"rssi\": %d, \"uptime_ms\": %lu}",
+          seqToSend,
+          vSenseRoutine,
+          rssi,
+          currentMillis
+        );
+      }
 
       sendUdpDualPath(routinePayload);
 

@@ -79,6 +79,8 @@ def resolve_tray_state_key(snapshot: Dict[str, Any]) -> str:
         return "VERIFYING"
     if snapshot.get("sentry_connected"):
         return "ARMED"
+    if snapshot.get("sentry_wait_alert_active"):
+        return "VERIFYING"
     return "STANDBY"
 
 
@@ -110,6 +112,8 @@ def build_tray_tooltip(snapshot: Dict[str, Any]) -> str:
             sentry_line = "Cek Diskonek..."
         elif "COOLDOWN" in cstate:
             sentry_line = "Cooldown"
+        elif snapshot.get("sentry_wait_alert_active"):
+            sentry_line = "ESP32 Timeout >60s"
         else:
             sentry_line = "ESP32 Belum Konek"
 
